@@ -2,11 +2,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { nanoid } from 'nanoid';
 import { db } from '../db.js';
-import { clearAuthCookie, hashPassword, isAllowedEmail, loadUserById, normalizeEmail, requireAuth, setAuthCookie, signToken, toAuthUser, verifyPassword, ALLOWED_DOMAIN, } from '../auth.js';
+import { accountsForLoginEmail, clearAuthCookie, hashPassword, isAllowedEmail, loadUserById, normalizeEmail, requireAuth, setAuthCookie, signToken, toAuthUser, verifyPassword, ALLOWED_DOMAIN, } from '../auth.js';
 import { logger } from '../logger.js';
 import { asyncHandler } from '../asyncHandler.js';
 import { enqueueReviewerRefill } from '../jobs/qaRefill.js';
-import { loginRateLimit, userRateLimit } from '../rateLimits.js';
+import { loginRateLimit, passwordResetIpLimit, userRateLimit } from '../rateLimits.js';
+import { getPasswordResetMailer } from '../mail/passwordResetMailer.js';
+import { confirmPasswordReset, requestPasswordReset } from '../users/passwordReset.js';
 export const authRouter = Router();
 export const authLimiter = loginRateLimit();
 const passwordChangeLimiter = userRateLimit(10, 15 * 60_000);
@@ -36,9 +38,43 @@ const changePasswordSchema = z.object({
     current_password: z.string().min(1),
     new_password: passwordSchema,
 });
-function findUserByEmail(email) {
-    return db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-}
+const resetEmail = z.string().max(254).trim().pipe(emailSchema);
+const resetRequest = z
+    .object({
+    email: resetEmail,
+    language: z.enum(['az', 'ru', 'en']).default('ru'),
+})
+    .strict();
+const resetConfirm = z
+    .object({ email: resetEmail, code: z.string().regex(/^\d{8}$/), new_password: z.string() })
+    .strict();
+authRouter.post('/auth/password-reset/request', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const mailer = getPasswordResetMailer();
+    if (!mailer)
+        return res
+            .status(503)
+            .json({ error: 'password_reset_unavailable', code: 'password_reset_unavailable' });
+    res.locals.passwordResetMailer = mailer;
+    next();
+}, passwordResetIpLimit('request'), (req, res) => {
+    const parsed = resetRequest.safeParse(req.body);
+    if (parsed.success)
+        requestPasswordReset(db, res.locals.passwordResetMailer, parsed.data.email, parsed.data.language);
+    return res.status(202).json({ ok: true });
+});
+authRouter.post('/auth/password-reset/confirm', passwordResetIpLimit('confirm'), asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = resetConfirm.safeParse(req.body);
+    if (!parsed.success)
+        return res.status(400).json({ error: 'invalid_reset_code', code: 'invalid_reset_code' });
+    if (!passwordSchema.safeParse(parsed.data.new_password).success)
+        return res.status(400).json({ error: 'weak_password', code: 'weak_password' });
+    const failure = await confirmPasswordReset(db, parsed.data.email, parsed.data.code, parsed.data.new_password);
+    if (failure)
+        return res.status(400).json({ error: failure, code: failure });
+    return res.json({ ok: true });
+}));
 function isPublicRegistrationEnabled() {
     return process.env.NODE_ENV !== 'production' || process.env.ALLOW_PUBLIC_REGISTRATION === 'true';
 }
@@ -57,7 +93,7 @@ authRouter.post('/auth/register', authLimiter, asyncHandler(async (req, res) => 
     const now = Date.now();
     const agentId = nanoid(12);
     const createRegistration = db.transaction(() => {
-        if (findUserByEmail(email))
+        if (accountsForLoginEmail(db, email).length)
             return false;
         // Public self-registration must not claim pre-existing agent profiles by email.
         // Admin-created users can still be explicitly linked from the user management UI.
@@ -91,7 +127,9 @@ authRouter.post('/auth/login', authLimiter, asyncHandler(async (req, res) => {
         return res.status(400).json({ error: 'invalid email or password' });
     }
     const { email, password } = parsed.data;
-    const user = findUserByEmail(email);
+    const matches = accountsForLoginEmail(db, email);
+    // Preserve an exact login when a pre-existing duplicate makes normalized recovery ambiguous.
+    const user = matches.length === 1 || matches[0]?.email === email ? matches[0] : undefined;
     if (!user || !user.active) {
         return res.status(401).json({ error: 'invalid email or password' });
     }

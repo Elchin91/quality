@@ -178,6 +178,28 @@ addColumnIfMissing('evaluation_comments', 'author_label', 'TEXT');
 addColumnIfMissing('evaluation_comments', 'source_ref', 'TEXT');
 addColumnIfMissing('users', 'session_version', 'INTEGER NOT NULL DEFAULT 0');
 migrateUserRoles(db);
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_users_normalized_login_email ON users(lower(trim(email)));
+  CREATE TABLE IF NOT EXISTS password_reset_challenges (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    session_version INTEGER NOT NULL,
+    nonce TEXT NOT NULL,
+    digest BLOB,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    failed_attempts INTEGER NOT NULL,
+    window_started_at INTEGER NOT NULL,
+    sent_count INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS invalidate_password_reset
+  AFTER UPDATE OF email, active, role, password_hash, session_version ON users
+  WHEN NEW.email IS NOT OLD.email OR NEW.active IS NOT OLD.active OR NEW.role IS NOT OLD.role
+    OR NEW.password_hash IS NOT OLD.password_hash OR NEW.session_version IS NOT OLD.session_version
+  BEGIN
+    UPDATE password_reset_challenges SET digest=NULL WHERE user_id=OLD.id AND digest IS NOT NULL;
+  END;
+`);
 createAppealSchema(db);
 createTeamSchema(db);
 seedHistoricalTeamMemberships(db);

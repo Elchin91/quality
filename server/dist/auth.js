@@ -18,6 +18,13 @@ export const USER_ROLES = ['admin', 'agent', 'team_lead', 'reviewer'];
 export function normalizeEmail(email) {
     return email.trim().toLowerCase();
 }
+/** Also recognize historical login emails with surrounding spaces or mixed case.
+ * Return two matches at most so callers can handle ambiguous mailboxes explicitly. */
+export function accountsForLoginEmail(database, email) {
+    return database
+        .prepare('SELECT * FROM users WHERE lower(trim(email))=? ORDER BY (email=?) DESC LIMIT 2')
+        .all(email, email);
+}
 export function isAllowedEmail(email) {
     const e = normalizeEmail(email);
     const at = e.lastIndexOf('@');

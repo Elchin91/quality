@@ -6,6 +6,7 @@ export const logger = pino({
             'req.body.password',
             'req.body.new_password',
             'req.body.current_password',
+            'req.body.code',
             'req.headers.cookie',
             'req.headers.authorization',
             '*.password',

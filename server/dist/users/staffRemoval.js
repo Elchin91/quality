@@ -33,6 +33,9 @@ function hasReferences(db, table, id) {
         OR (?='users' AND s.name='ai_evaluation_heads' AND c.name='owner_id'))`)
         .all(table, JSON.stringify(legacyColumns), table);
     for (const { tbl, col } of refs) {
+        // A login's expiring recovery challenge is discarded with the login.
+        if (table === 'users' && tbl === 'password_reset_challenges' && col === 'user_id')
+            continue;
         // These are the login's own assignment preferences and their optional last editor.
         // Actual tasks, cursor, source mappings and history are checked independently.
         if (table === 'users' &&

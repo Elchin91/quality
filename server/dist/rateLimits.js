@@ -8,6 +8,21 @@ export function mountPublicAuthRateLimit(app) {
         legacyHeaders: false,
     }));
 }
+// Recovery has its own IP budgets so a burst of requests does not lock a whole office out of login.
+export function passwordResetIpLimit(stage) {
+    return rateLimit({
+        windowMs: 15 * 60_000,
+        limit: stage === 'request' ? 120 : 200,
+        standardHeaders: true,
+        legacyHeaders: false,
+        handler: (_req, res) => {
+            if (stage === 'request')
+                res.status(202).json({ ok: true });
+            else
+                res.status(429).json({ error: 'rate_limited', code: 'rate_limited' });
+        },
+    });
+}
 // Install only after requireAuth: shared corporate NAT must not merge accounts.
 export function userRateLimit(limit, windowMs) {
     return rateLimit({

@@ -163,6 +163,7 @@ app.use(pinoHttp({
         'req.body.password',
         'req.body.current_password',
         'req.body.new_password',
+        'req.body.code',
     ],
 }));
 const ALLOWED_ORIGINS = parseAllowedOrigins(process.env.CORS_ORIGINS);
