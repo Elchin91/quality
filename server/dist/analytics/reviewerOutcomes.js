@@ -36,6 +36,14 @@ const publications = `SELECT e.id, e.evaluator_id, e.score, e.created_at
         NOT EXISTS (SELECT 1 FROM call_qa_tasks t WHERE t.evaluation_id=e.id))
       OR ${linked('chat')} OR ${linked('call')}
     )`;
+export function readReviewerDailyPublications(db, range) {
+    return db
+        .prepare(`WITH publications AS (${publications})
+       SELECT date(created_at / 1000.0, 'unixepoch', '+4 hours') AS date,
+         evaluator_id AS reviewerId, COUNT(*) AS count
+       FROM publications GROUP BY date, evaluator_id ORDER BY date, evaluator_id`)
+        .all(range);
+}
 export function readReviewerDayPublications(db, range) {
     const rows = db
         .prepare(`WITH publications AS (${publications})

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { bakuReviewDay } from '../qaAutomation/reviewWindow.js';
 import { bakuDate } from './filters.js';
-import { emptyReviewerOutcomes, readReviewerDayPublications, readReviewerOutcomes, } from './reviewerOutcomes.js';
+import { emptyReviewerOutcomes, readReviewerDailyPublications, readReviewerDayPublications, readReviewerOutcomes, } from './reviewerOutcomes.js';
 import { emptyReviewerWork, readReviewerWork } from './reviewerWork.js';
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const querySchema = z
@@ -59,6 +59,7 @@ export function buildReviewerStatistics(db, period, asOfMs) {
             day: period.day,
             channel: period.channel,
             asOfMs,
+            dailyPublications: readReviewerDailyPublications(db, period),
             rows: reviewers.map((person) => {
                 const { lastStartMs, ...tasks } = work.get(person.id) ?? emptyReviewerWork();
                 const day = publications.get(person.id);
