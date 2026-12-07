@@ -43,7 +43,7 @@ export function appealCallContact(metadata) {
     return contact(phone(values.phone) ?? values.caller_number, 'phone');
 }
 /** Create once per authorized list/detail response; source-schema checks are not repeated per row. */
-export function createEvaluationContactResolver(db) {
+export function createEvaluationContactResolver(db, options = {}) {
     const columns = (table) => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
     const prepareSource = (table, value, channels = false) => {
         const cols = columns(table);
@@ -72,7 +72,9 @@ export function createEvaluationContactResolver(db) {
     return (row) => {
         if (row.status !== 'completed')
             return empty();
-        const fallback = historicalEvaluationContact(row.source_metadata_json);
+        const fallback = options.appeal
+            ? appealCallContact(row.source_metadata_json)
+            : historicalEvaluationContact(row.source_metadata_json);
         const channel = row.type;
         if ((channel !== 'call' && channel !== 'chat') || typeof row.source_ref !== 'string')
             return fallback;
@@ -85,7 +87,7 @@ export function createEvaluationContactResolver(db) {
         const source = sources[channel]?.get(sourceId);
         if (!source)
             return fallback;
-        const linked = source.agent_id === row.agent_id ||
+        const linked = (!options.appeal && source.agent_id === row.agent_id) ||
             (typeof row.id === 'string' && tasks[channel]?.get(row.id, row.agent_id, sourceId));
         if (!linked)
             return fallback;

@@ -5,7 +5,7 @@ import { criteriaKeysFor, isQaV2Kind, parseCriteriaFor, scoreFor, } from '../pro
 import { QA_V2_PENALTY_CRITERIA } from '../prompts/qaV2Scorecard.js';
 import { writeAppEventIfReady } from '../realtime/appEvents.js';
 import { appealEligibility } from './date.js';
-import { selectEligibleReviewer } from './assignment.js';
+import { reassignmentTarget, selectEligibleReviewer, } from './assignment.js';
 import { appealLead, evaluationLead } from './leadRouting.js';
 import { publishAppealChange } from './notifications.js';
 import { AppealError } from './types.js';
@@ -227,6 +227,7 @@ export class AppealService {
             const reviewer = selectEligibleReviewer(this.db, {
                 originalEvaluatorUserId: appeal.original_evaluator_user_id,
                 originalReviewerLabel: appeal.original_reviewer_label,
+                evaluationId: appeal.evaluation_id,
                 randomIndex: this.options.randomIndex,
             });
             const next = reviewer ? 'pending_review' : 'pending_assignment';
@@ -289,19 +290,7 @@ export class AppealService {
     reassign(input) {
         return runImmediate(this.db, () => {
             const appeal = this.appeal(input.appealId);
-            const assignedInactive = appeal.status === 'pending_review' && appeal.assigned_reviewer_id
-                ? !this.db
-                    .prepare("SELECT id FROM users WHERE id=? AND role='reviewer' AND active=1 AND must_change_password=0")
-                    .get(appeal.assigned_reviewer_id)
-                : false;
-            if (appeal.status !== 'pending_assignment' && !assignedInactive) {
-                throw new AppealError('appeal_state_conflict', 409);
-            }
-            const reviewer = selectEligibleReviewer(this.db, {
-                originalEvaluatorUserId: appeal.original_evaluator_user_id,
-                originalReviewerLabel: appeal.original_reviewer_label,
-                randomIndex: this.options.randomIndex,
-            });
+            const reviewer = reassignmentTarget(this.db, appeal, input.selection, this.options.randomIndex);
             if (!reviewer)
                 return appeal;
             const now = Date.now();
@@ -311,7 +300,22 @@ export class AppealService {
                 .run(reviewer, now, now, appeal.id, appeal.status);
             if (updated.changes !== 1)
                 throw new AppealError('appeal_state_conflict', 409);
-            this.event(appeal.id, input.actorUserId, 'reviewer_assigned', appeal.status, 'pending_review', now);
+            this.event(appeal.id, input.actorUserId, 'reviewer_assigned', appeal.status, 'pending_review', now, { previous_reviewer_id: appeal.assigned_reviewer_id, reviewer_id: reviewer });
+            if (appeal.assigned_reviewer_id) {
+                this.db
+                    .prepare(`DELETE FROM notifications WHERE type='appeal_review_assigned'
+          AND entity_type='appeal' AND entity_id=? AND recipient_user_id=?`)
+                    .run(appeal.id, appeal.assigned_reviewer_id);
+                writeAppEventIfReady(this.db, {
+                    type: 'appeal.changed',
+                    entityType: 'appeal',
+                    entityId: appeal.id,
+                    revision: now,
+                    now,
+                    recipientUserId: appeal.assigned_reviewer_id,
+                    recipientRole: 'reviewer',
+                });
+            }
             this.notify(reviewer, 'appeal_review_assigned', appeal.id, now);
             return this.appeal(appeal.id);
         });

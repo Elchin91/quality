@@ -7,7 +7,7 @@ import { manualRecordingRow, openManualRecording } from './manualRecording.js';
 import { conversationScope, exactConversationTask } from './access.js';
 function recording(input) {
     const scope = conversationScope(input.db, input.actorId, input.evaluationId, input.teamLeadId, input.appealId);
-    if (!scope || scope.actor.role === 'reviewer')
+    if (!scope || (scope.actor.role === 'reviewer' && !scope.appealId))
         throw new Error('not_found');
     if (scope.appealId && !scope.evaluation.source_ref?.startsWith('call-qa:')) {
         const upload = manualRecordingRow(input.db, scope.evaluation);
@@ -86,7 +86,9 @@ export async function openEvaluationRecording(input) {
                 ? 'admin_preview'
                 : row.role === 'agent'
                     ? 'agent_stream'
-                    : 'team_lead_stream';
+                    : row.role === 'reviewer'
+                        ? 'reviewer_stream'
+                        : 'team_lead_stream';
             input.db
                 .prepare(`INSERT INTO call_recording_access_events
         (id,source_record_id,task_id,actor_user_id,actor_role,action,playback_session_id,created_at_utc)

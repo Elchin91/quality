@@ -14,14 +14,20 @@ export function conversationScope(db, actorId, evaluationId, selectedLead, appea
     if (!evaluation)
         return null;
     if (appealId !== undefined) {
-        if (selectedLead !== undefined || (actor.role !== 'team_lead' && actor.role !== 'admin'))
+        if (selectedLead !== undefined || actor.role === 'agent')
             return null;
         if (evaluation.type === 'chat')
             return null;
+        const reviewer = actor.role === 'reviewer';
+        const condition = reviewer
+            ? " AND p.status='pending_review' AND p.assigned_reviewer_id=?"
+            : actor.role === 'team_lead'
+                ? ' AND ' + sharedLeadInboxSql
+                : '';
         const visible = db
             .prepare(`SELECT 1 FROM appeals p WHERE p.id=? AND p.evaluation_id=? AND p.agent_id=?
-       ${actor.role === 'team_lead' ? 'AND ' + sharedLeadInboxSql : ''}`)
-            .get(appealId, evaluation.id, evaluation.agent_id);
+       ${condition}`)
+            .get(appealId, evaluation.id, evaluation.agent_id, ...(reviewer ? [actor.id] : []));
         return visible ? { evaluation, actor, appealId } : null;
     }
     if (evaluation.type === 'unknown' && evaluation.source_ref?.startsWith('m10:')) {

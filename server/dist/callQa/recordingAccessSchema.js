@@ -178,6 +178,17 @@ export function createRecordingAccessGuards(db) {
       AND actor.role='agent' AND actor.active=1 AND actor.must_change_password=0
   )`
         : '1=1';
+    const reviewerAppeal = agentReady &&
+        tableHasColumns(db, 'appeals', ['evaluation_id', 'agent_id', 'status', 'assigned_reviewer_id'])
+        ? `OR EXISTS (
+        SELECT 1 FROM call_qa_tasks tasks JOIN evaluations e ON e.id=tasks.evaluation_id
+        JOIN appeals p ON p.evaluation_id=e.id AND p.agent_id=e.agent_id
+        WHERE tasks.id=NEW.task_id AND tasks.source_record_id=NEW.source_record_id
+          AND tasks.status='completed' AND tasks.agent_id=e.agent_id AND e.type='call'
+          AND e.status='completed' AND e.source_ref='call-qa:'||tasks.source_record_id
+          AND p.status='pending_review' AND p.assigned_reviewer_id=NEW.actor_user_id
+      )`
+        : '';
     const identityTrigger = hasFullAccessDependencies(db)
         ? `CREATE TRIGGER call_recording_access_events_identity_insert
       BEFORE INSERT ON call_recording_access_events
@@ -209,12 +220,12 @@ export function createRecordingAccessGuards(db) {
           (NEW.actor_role<>'admin' OR NEW.task_id IS NOT NULL)
         ) OR (
           NEW.action='reviewer_stream' AND
-          (NEW.actor_role<>'reviewer' OR NEW.task_id IS NULL OR NOT EXISTS (
+          (NEW.actor_role<>'reviewer' OR NEW.task_id IS NULL OR NOT (EXISTS (
             SELECT 1 FROM call_qa_tasks tasks
             WHERE tasks.id=NEW.task_id AND tasks.source_record_id=NEW.source_record_id
               AND tasks.reviewer_user_id=NEW.actor_user_id
               AND tasks.status IN ('assigned','in_progress')
-          ))
+          ) ${reviewerAppeal}))
         ) OR (NEW.action='team_lead_stream' AND (${teamGuard}))
         OR (NEW.action='agent_stream' AND (${agentGuard}))
     BEGIN SELECT RAISE(ABORT, 'invalid recording access event'); END`

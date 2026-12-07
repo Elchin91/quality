@@ -96,6 +96,8 @@ export function serializeLeadAppeal(row, evidence) {
 export function serializeReviewerAppeal(row, evidence) {
     return {
         ...commonWorkItem(row, evidence),
+        type: evidence?.type ?? null,
+        contact: evidence?.contact ?? null,
         reviewer_note: row.reviewer_note,
         evaluation: serializeEvidence(evidence, 'reviewer'),
     };
@@ -103,6 +105,8 @@ export function serializeReviewerAppeal(row, evidence) {
 export function serializeAdminAppeal(row, evidence) {
     return {
         ...row,
+        type: evidence?.type ?? null,
+        contact: evidence?.contact ?? null,
         agent_name: evidence?.agent_name ?? null,
         evaluation: serializeEvidence(evidence, 'admin'),
     };

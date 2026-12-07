@@ -3,9 +3,12 @@ import { z } from 'zod';
 import { db } from '../db.js';
 import { requireAgent, requireRole } from '../auth.js';
 import { AppealService } from '../appeals/service.js';
+import { normalizeAlias, reassignmentOptions } from '../appeals/assignment.js';
+import { withAppealSummaryContact } from '../appeals/contact.js';
 import { sharedLeadInboxSql } from '../appeals/leadRouting.js';
 import { APPEAL_STATUSES, AppealError } from '../appeals/types.js';
 import { serializeAdminAppeal, serializeAgentAppeal, serializeLeadAppeal, serializeReviewerAppeal, } from '../appeals/serialization.js';
+import { createEvaluationContactResolver } from '../contactContext/evaluationContact.js';
 import { resolveEvaluationEvidence } from '../chatQa/service.js';
 const service = new AppealService(db);
 export const appealsRouter = Router();
@@ -14,6 +17,24 @@ const leadDecisionSchema = z.object({
     decision: z.enum(['approve', 'reject']),
     note: z.string().trim().max(4000).nullable().optional(),
 });
+const reviewerId = z.string().trim().min(1).max(200);
+const reassignmentSchema = z.union([
+    z
+        .object({ reviewer_id: reviewerId, expected_assigned_reviewer_id: reviewerId.nullable() })
+        .strict(),
+    z.object({}).strict(),
+]);
+db.function('appeal_reviewer_alias', { deterministic: true }, (label) => typeof label === 'string' ? normalizeAlias(label) : null);
+const adminJoins = `FROM appeals p
+  LEFT JOIN evaluations e ON e.id=p.evaluation_id AND e.agent_id=p.agent_id
+  LEFT JOIN users original ON original.id=p.original_evaluator_user_id
+  LEFT JOIN reviewer_aliases alias ON alias.normalized_label=appeal_reviewer_alias(p.original_reviewer_label)
+  LEFT JOIN users historical ON historical.id=alias.user_id
+  LEFT JOIN users assigned ON assigned.id=p.assigned_reviewer_id`;
+const reviewerNames = `COALESCE(
+  CASE WHEN original.role='admin' AND e.source_ref LIKE 'm10:%' THEN NULL ELSE original.name END,
+  historical.name, NULLIF(TRIM(p.original_reviewer_label),'')
+) AS original_reviewer_name, assigned.name AS assigned_reviewer_name`;
 // Criteria are validated against the original evaluation's checklist in the service
 // (M10 / Telesales 0–4, chat_v2 / call_v2 thumbs); the route only bounds the shape.
 const criteriaSchema = z
@@ -40,14 +61,18 @@ function sendError(res, error) {
 function list(sql, args = []) {
     return db.prepare(sql).all(...args);
 }
-function evidence(row) {
+function evidence(row, contactFor = createEvaluationContactResolver(db, { appeal: true })) {
     const evaluation = db
         .prepare(`SELECT e.id,e.agent_id,e.score,e.criteria_json,e.source_metadata_json,
-      e.source_text,e.criteria_notes_json,e.summary,e.type,e.strengths_json,e.improvements_json,
-    a.name agent_name FROM evaluations e LEFT JOIN agents a ON a.id=e.agent_id WHERE e.id=?`)
-        .get(row.evaluation_id);
+      e.source_text,e.criteria_notes_json,e.summary,e.type,e.strengths_json,e.improvements_json,e.status,e.source_ref,
+    a.name agent_name FROM evaluations e LEFT JOIN agents a ON a.id=e.agent_id WHERE e.id=? AND e.agent_id=?`)
+        .get(row.evaluation_id, row.agent_id);
     return evaluation
-        ? { ...evaluation, retained_evidence_json: resolveEvaluationEvidence(db, row.evaluation_id) }
+        ? {
+            ...evaluation,
+            contact: contactFor(evaluation),
+            retained_evidence_json: resolveEvaluationEvidence(db, row.evaluation_id),
+        }
         : null;
 }
 appealsRouter.post('/me/evaluations/:id/appeals', requireAgent, (req, res) => {
@@ -97,8 +122,9 @@ appealsRouter.get('/me/appeals/:id', requireAgent, (req, res) => {
     });
 });
 appealsRouter.get('/appeals/lead-inbox', requireRole('team_lead'), (_req, res) => {
+    const contactFor = createEvaluationContactResolver(db, { appeal: true });
     res.json({
-        items: list(`SELECT p.* FROM appeals p WHERE ${sharedLeadInboxSql} ORDER BY p.created_at,p.id`).map((row) => serializeLeadAppeal(row, evidence(row))),
+        items: list(`SELECT p.* FROM appeals p WHERE ${sharedLeadInboxSql} ORDER BY p.created_at,p.id`).map((row) => serializeLeadAppeal(row, evidence(row, contactFor))),
     });
 });
 appealsRouter.post('/appeals/:id/lead-decision', requireRole('team_lead'), (req, res) => {
@@ -122,9 +148,10 @@ appealsRouter.post('/appeals/:id/lead-decision', requireRole('team_lead'), (req,
     }
 });
 appealsRouter.get('/appeals/reviewer-inbox', requireRole('reviewer'), (req, res) => {
+    const contactFor = createEvaluationContactResolver(db, { appeal: true });
     res.json({
         items: list(`SELECT * FROM appeals WHERE assigned_reviewer_id=? AND status='pending_review'
-    ORDER BY assigned_at`, [req.user.id]).map((row) => serializeReviewerAppeal(row, evidence(row))),
+    ORDER BY assigned_at`, [req.user.id]).map((row) => serializeReviewerAppeal(row, evidence(row, contactFor))),
     });
 });
 appealsRouter.get('/appeals/:id/review', requireRole('reviewer'), (req, res) => {
@@ -158,9 +185,10 @@ appealsRouter.get('/appeals/admin', requireRole('admin'), (req, res) => {
     // Preserve the unfiltered response for existing clients. The admin page uses the
     // paginated form and loads evidence only after an appeal is selected.
     if (Object.keys(req.query).length === 0) {
+        const contactFor = createEvaluationContactResolver(db, { appeal: true });
         return res.json({
-            items: list('SELECT * FROM appeals ORDER BY created_at DESC').map((row) => ({
-                ...serializeAdminAppeal(row, evidence(row)),
+            items: list(`SELECT p.*, ${reviewerNames} ${adminJoins} ORDER BY p.created_at DESC`).map((row) => ({
+                ...serializeAdminAppeal(row, evidence(row, contactFor)),
                 admin_lead_fallback_required: service.needsAdminLeadFallback(row),
             })),
         });
@@ -189,8 +217,9 @@ appealsRouter.get('/appeals/admin', requireRole('admin'), (req, res) => {
     const total = db.prepare(`SELECT count(*) total FROM appeals p ${where}`).get(...args).total;
     const items = db
         .prepare(`SELECT p.id,p.evaluation_id,p.agent_id,p.reason,p.status,p.created_at,
-    p.updated_at,p.resolved_at,a.name agent_name
-    FROM appeals p LEFT JOIN agents a ON a.id=p.agent_id ${where}
+    p.updated_at,p.resolved_at,a.name agent_name, ${reviewerNames},
+    e.type,e.status AS evaluation_status,e.source_ref,e.source_metadata_json
+    ${adminJoins} LEFT JOIN agents a ON a.id=p.agent_id ${where}
     ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?`)
         .all(...args, limit, (page - 1) * limit);
     const countWhere = agentId ? 'WHERE agent_id=?' : '';
@@ -206,7 +235,7 @@ appealsRouter.get('/appeals/admin', requireRole('admin'), (req, res) => {
     FROM appeals p LEFT JOIN agents a ON a.id=p.agent_id ORDER BY name`)
         .all();
     return res.json({
-        items,
+        items: items.map(withAppealSummaryContact(db)),
         page,
         limit,
         total,
@@ -214,17 +243,24 @@ appealsRouter.get('/appeals/admin', requireRole('admin'), (req, res) => {
         operators,
     });
 });
+function adminDetail(id) {
+    const row = db.prepare(`SELECT p.*, ${reviewerNames} ${adminJoins} WHERE p.id=?`).get(id);
+    if (!row)
+        return null;
+    return {
+        ...serializeAdminAppeal(row, evidence(row)),
+        admin_lead_fallback_required: service.needsAdminLeadFallback(row),
+        eligible_reviewers: reassignmentOptions(db, row),
+    };
+}
 appealsRouter.get('/appeals/admin/:id', requireRole('admin'), (req, res) => {
     if (!/^[A-Za-z0-9_-]{1,200}$/u.test(req.params.id)) {
         return res.status(400).json({ error: 'invalid_input', code: 'invalid_input' });
     }
-    const row = db.prepare('SELECT * FROM appeals WHERE id=?').get(req.params.id);
-    if (!row)
+    const detail = adminDetail(req.params.id);
+    if (!detail)
         return res.status(404).json({ error: 'not_found', code: 'not_found' });
-    res.json({
-        ...serializeAdminAppeal(row, evidence(row)),
-        admin_lead_fallback_required: service.needsAdminLeadFallback(row),
-    });
+    res.json(detail);
 });
 appealsRouter.post('/appeals/:id/admin-lead-decision', requireRole('admin'), (req, res) => {
     const parsed = leadDecisionSchema.safeParse(req.body);
@@ -239,7 +275,7 @@ appealsRouter.post('/appeals/:id/admin-lead-decision', requireRole('admin'), (re
                 decision: parsed.data.decision,
                 note: parsed.data.note ?? null,
             });
-            return serializeAdminAppeal(row, evidence(row));
+            return adminDetail(row.id);
         })());
     }
     catch (error) {
@@ -247,9 +283,16 @@ appealsRouter.post('/appeals/:id/admin-lead-decision', requireRole('admin'), (re
     }
 });
 appealsRouter.post('/appeals/:id/reassign', requireRole('admin'), (req, res) => {
+    const parsed = reassignmentSchema.safeParse(req.body ?? {});
+    if (!parsed.success)
+        return res.status(400).json({ error: 'invalid_input', code: 'invalid_input' });
     try {
-        const row = service.reassign({ appealId: req.params.id, actorUserId: req.user.id });
-        res.json(serializeAdminAppeal(row, evidence(row)));
+        const row = service.reassign({
+            appealId: req.params.id,
+            actorUserId: req.user.id,
+            selection: 'reviewer_id' in parsed.data ? parsed.data : undefined,
+        });
+        res.json(adminDetail(row.id));
     }
     catch (error) {
         sendError(res, error);

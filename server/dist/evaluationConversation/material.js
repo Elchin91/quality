@@ -21,7 +21,7 @@ export function conversationMaterial(db, scope) {
         : teamLeadId
             ? `?team_lead_user_id=${encodeURIComponent(teamLeadId)}`
             : '';
-    const recordingUrl = scope.actor.role !== 'reviewer' && (call?.recording_available || manual)
+    const recordingUrl = (scope.actor.role !== 'reviewer' || appealId) && (call?.recording_available || manual)
         ? `/api/evaluations/${encodeURIComponent(evaluation.id)}/recording${query}`
         : null;
     return {
