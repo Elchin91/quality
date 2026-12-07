@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { db } from '../db.js';
 import { buildAnalyticsDashboard } from '../analytics/dashboard.js';
+import { buildReviewerStatistics, reviewerStatisticsWindow, } from '../analytics/reviewerStatistics.js';
 import { parseAnalyticsFilters } from '../analytics/filters.js';
 import { andWhere, parseScorecardFilter, scorecardFilterSql, } from '../analytics/scorecardFilter.js';
 import { effectiveCriteriaSql, effectiveEvaluationProjection, effectiveScoreSql, businessDateSql, } from '../effectiveEvaluations.js';
@@ -17,6 +18,14 @@ function scorecardFromQuery(value, res) {
 }
 export function createAnalyticsRouter(database) {
     const router = Router();
+    router.get('/analytics/reviewer-statistics', (req, res) => {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const now = Date.now();
+        const period = reviewerStatisticsWindow(req.query, now);
+        if (!period)
+            return res.status(400).json({ error: 'invalid reviewer statistics filters' });
+        return res.json(buildReviewerStatistics(database, period, now));
+    });
     router.get('/analytics/dashboard', (req, res) => {
         try {
             const filters = parseAnalyticsFilters(req.query);
