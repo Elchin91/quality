@@ -1,0 +1,1 @@
+import{t as e}from"./react-CV1S_bb1.js";import{t}from"./utils-DpH4YA2h.js";import{n}from"./badge-D4KL0EPu.js";var r=e();function i({rating:e,className:i}){return e!==1&&e!==2&&e!==3?null:(0,r.jsxs)(`span`,{className:t(n({variant:`outline`}),`whitespace-nowrap border-primary/30 bg-primary/5 tabular-nums`,i),children:[`CSAT · `,e,`/5`]})}export{i as t};

@@ -1,7 +1,11 @@
 import { createDailyDeliverySchema } from './dailyRepository.js';
+import { createCsatSchema } from './csatFeed.js';
+import { createSampleSchema } from './sampleQueries.js';
 /** Additive, repeatable migration. The snapshot is replaceable; confirmations are retained. */
 export function createQaAutomationSchema(db) {
     createDailyDeliverySchema(db);
+    createCsatSchema(db);
+    createSampleSchema(db);
     db.exec(`
     CREATE TABLE IF NOT EXISTS qa_roster_snapshots (
       month TEXT PRIMARY KEY CHECK(month GLOB '????-??'),

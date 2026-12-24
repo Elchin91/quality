@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { isObservedOmnichannelId } from '../callQa/sourceTypes.js';
 import { previousBakuDay } from '../qaAutomation/reviewWindow.js';
 import { mapWithConcurrency } from './boundedPool.js';
 import { httpTimestamp } from './httpContract.js';
@@ -29,7 +30,6 @@ const rowSchema = z
         .optional(),
 })
     .passthrough();
-const OMNICHANNEL_ID = /^\d{10}\.\d{3,6}$/;
 const MIN_OUTBOUND_TALK_SECONDS = 30;
 const elapsed = (started) => Math.round(performance.now() - started);
 const isNull = (value) => value === null || value === undefined;
@@ -167,14 +167,14 @@ export async function runHttpProbe(input) {
     const answered = outbound.filter((row) => row.status === 'COMPLETED' &&
         typeof row.talkDuration === 'number' &&
         row.talkDuration >= MIN_OUTBOUND_TALK_SECONDS);
-    const withLocator = answered.filter((row) => typeof row.omniChannelId === 'string' && OMNICHANNEL_ID.test(row.omniChannelId));
+    const locators = answered.map((row) => row.omniChannelId).filter(isObservedOmnichannelId);
     const recordings = { checked: 0, found: 0, failed: 0 };
     if (input.hasRecording) {
-        const step = Math.max(1, Math.floor(withLocator.length / 3));
-        for (const row of withLocator.filter((_, i) => i % step === 0).slice(0, 3)) {
+        const step = Math.max(1, Math.floor(locators.length / 3));
+        for (const locator of locators.filter((_, i) => i % step === 0).slice(0, 3)) {
             recordings.checked++;
             try {
-                if (await input.hasRecording(row.omniChannelId))
+                if (await input.hasRecording(locator))
                     recordings.found++;
             }
             catch {
@@ -185,7 +185,7 @@ export async function runHttpProbe(input) {
     const outboundSummary = {
         total: outbound.length,
         answered30: answered.length,
-        locatorValid: withLocator.length,
+        locatorValid: locators.length,
         withAgent: answered.filter((row) => typeof row.agentId === 'number').length,
         recordings: input.hasRecording ? recordings : { skipped: 'recording_client_unavailable' },
     };

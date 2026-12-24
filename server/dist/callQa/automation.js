@@ -1,7 +1,6 @@
-import { ordinarySourcePredicate } from '../qaPurpose.js';
-import { callDirectionSql } from '../callsDirectory/groups.js';
-import { unusableSql } from '../qaUnusable/unusable.js';
-import { callDurationSql, readCallQaPolicy } from './policy.js';
+import { availableCallCandidates } from './candidates.js';
+import { ordinaryRemaining } from '../qaAutomation/sampleLog.js';
+import { readCallQaPolicy } from './policy.js';
 import { nanoid } from 'nanoid';
 import { bakuReviewDay, previousBakuDay } from '../qaAutomation/reviewWindow.js';
 import { quotaFor } from '../qaAutomation/quota.js';
@@ -133,34 +132,6 @@ async function syncPreviousDay(dependencies, signal, reviewDate) {
         throw callSyncError(error);
     }
 }
-function candidateSourceIds(dependencies, reviewDate, deliveryDate) {
-    const day = reviewDate ? bakuReviewDay(reviewDate) : previousBakuDay(nowFrom(dependencies.clock));
-    const duration = callDurationSql(dependencies.db, 'records');
-    // A cancelled task frees its recording again, as for chats.
-    return dependencies.db
-        .prepare(`SELECT records.id,records.agent_id
-       FROM call_source_records records
-       JOIN external_agent_mappings mappings
-         ON mappings.source_system='m10' AND mappings.external_agent_id=records.external_agent_id
-        AND mappings.agent_id=records.agent_id AND mappings.status='confirmed'
-       WHERE records.baku_date=?
-         AND records.agent_id IS NOT NULL AND records.eligibility_status='eligible'
-         AND ${ordinarySourcePredicate(dependencies.db, 'call_source_records', 'records')}
-         AND records.eligibility_decision_version=1 AND records.recording_locator IS NOT NULL
-         AND ${callDirectionSql(dependencies.db, 'records')}
-         AND ${duration.sql}
-         AND ${unusableSql(dependencies.db, 'call', 'records.id')}
-         ${deliveryDate ? `AND NOT EXISTS(SELECT 1 FROM qa_daily_delivery_items i WHERE i.review_date=? AND i.channel='call' AND i.source_id=records.id)` : ''}
-         AND NOT EXISTS(SELECT 1 FROM call_qa_tasks tasks
-           WHERE tasks.source_record_id=records.id AND tasks.status<>'cancelled')
-       ORDER BY
-         (SELECT COUNT(*) FROM call_qa_tasks tasks
-          JOIN call_source_records prior ON prior.id=tasks.source_record_id
-          WHERE tasks.agent_id=records.agent_id AND prior.baku_date=records.baku_date
-            AND tasks.status<>'cancelled') ASC,
-         RANDOM() LIMIT ?`)
-        .all(day.date, ...duration.params, ...(deliveryDate ? [deliveryDate] : []), MAX_CANDIDATES_PER_CYCLE);
-}
 /** Source I/O precedes the immediate transaction inside assignAutomaticCallQaTask. */
 export function createCallQaAutomation(dependencies) {
     return {
@@ -185,7 +156,13 @@ export function createCallQaAutomation(dependencies) {
             let assigned = 0;
             let attempted = 0;
             let failed = 0;
-            const candidates = candidateSourceIds(dependencies, reviewDate, deliveryDate);
+            const date = reviewDate ?? previousBakuDay(nowFrom(dependencies.clock)).date;
+            const candidates = availableCallCandidates(dependencies.db, {
+                first: date,
+                last: date,
+                deliveryDate,
+                limit: MAX_CANDIDATES_PER_CYCLE,
+            });
             let bounded = Boolean(deliveryDate && candidates.length === MAX_CANDIDATES_PER_CYCLE);
             const skip = (id) => {
                 if (deliveryDate)
@@ -200,7 +177,9 @@ export function createCallQaAutomation(dependencies) {
                     bounded = true;
                     break;
                 }
-                if (!quotaFor(dependencies.db, candidate.agent_id, nowFrom(dependencies.clock), 'call', reviewDate).allowed) {
+                const quota = quotaFor(dependencies.db, candidate.agent_id, nowFrom(dependencies.clock), 'call', reviewDate);
+                if (!quota.allowed ||
+                    ordinaryRemaining(dependencies.db, quota, reviewDate, nowFrom(dependencies.clock).getTime()) <= 0) {
                     skip(candidate.id);
                     continue;
                 }

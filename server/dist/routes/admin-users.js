@@ -7,6 +7,7 @@ import { asyncHandler } from '../asyncHandler.js';
 import { setTeamMembership } from '../team/service.js';
 import { writeStaffAudit } from '../users/staffAudit.js';
 import { deleteStaffRecord } from '../users/staffRemoval.js';
+import { canonicalAgentId, possibleProfileCollision } from '../users/profileLinks.js';
 import { enqueueReviewerRefill } from '../jobs/qaRefill.js';
 import { configuredDefaultCapacity, reviewerReadiness, reviewerReadinessMap, updateReviewerProfile, REVIEWER_GROUPS, } from '../reviewerAssignment/repository.js';
 export const adminUsersRouter = Router();
@@ -24,7 +25,9 @@ function assertStaffActor(actorId, expectedSession) {
 }
 function isAgentLinkConstraint(error) {
     const message = error instanceof Error ? error.message : String(error);
-    return message.includes('users.agent_id') || message.includes('idx_users_agent_unique');
+    return (message.includes('users.agent_id') ||
+        message.includes('idx_users_agent_unique') ||
+        message.includes('historical_profile_is_linked'));
 }
 adminUsersRouter.get('/admin/users', requireAuth, requireAdmin, (_req, res) => {
     const rows = db
@@ -117,12 +120,14 @@ adminUsersRouter.post('/admin/users', requireAuth, requireAdmin, asyncHandler(as
                     agent_id = match.id;
                 }
                 else {
-                    if (db.prepare('SELECT id FROM agents WHERE lower(trim(name))=lower(?)').get(name))
+                    if (possibleProfileCollision(db, name))
                         return { status: 409, error: 'existing profile must be selected' };
                     agent_id = nanoid(12);
                     db.prepare('INSERT INTO agents (id, name, email, avatar_url, created_at) VALUES (?, ?, ?, NULL, ?)').run(agent_id, name, email, Date.now());
                 }
             }
+            if (agent_id && canonicalAgentId(db, agent_id) !== agent_id)
+                return { status: 409, error: AGENT_ALREADY_LINKED };
             const agentOwner = agent_id
                 ? db.prepare('SELECT id FROM users WHERE agent_id = ? LIMIT 1').get(agent_id)
                 : undefined;
@@ -222,6 +227,12 @@ adminUsersRouter.patch('/admin/users/:id', requireAuth, requireAdmin, asyncHandl
             : target.agent_id
         : null;
     if (resultingAgentId) {
+        if (canonicalAgentId(db, resultingAgentId) !== resultingAgentId)
+            return res.status(409).json({ error: AGENT_ALREADY_LINKED });
+        if (parsed.data.name &&
+            parsed.data.name !== target.name &&
+            possibleProfileCollision(db, parsed.data.name, resultingAgentId))
+            return res.status(409).json({ error: 'existing profile must be selected' });
         const linkedAgent = db.prepare('SELECT id FROM agents WHERE id = ?').get(resultingAgentId);
         if (!linkedAgent)
             return res.status(400).json({ error: 'agent not found' });

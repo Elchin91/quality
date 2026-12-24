@@ -1,30 +1,65 @@
 import { nanoid } from 'nanoid';
 import { normalizeRosterName } from '../qaAutomation/types.js';
+import { assignableAgents, canonicalAgentId, possibleNameKey } from '../users/profileLinks.js';
 const SOURCE_SYSTEM = 'm10';
 function findAgent(db, row, mapping, previousAgentId) {
+    const known = new Set();
     if (mapping?.status === 'confirmed' && mapping.agent_id)
-        return { agentId: mapping.agent_id, issue: null };
+        known.add(canonicalAgentId(db, mapping.agent_id));
     if (previousAgentId && db.prepare('SELECT 1 FROM agents WHERE id=?').get(previousAgentId))
-        return { agentId: previousAgentId, issue: null };
+        known.add(canonicalAgentId(db, previousAgentId));
     const email = row.email ?? row.derivedEmail;
     if (email) {
-        const byEmail = db
-            .prepare('SELECT agent_id FROM users WHERE lower(email)=? AND agent_id IS NOT NULL')
-            .get(email);
-        if (byEmail)
-            return { agentId: byEmail.agent_id, issue: null };
+        const matches = db
+            .prepare('SELECT role,agent_id FROM users WHERE lower(trim(email))=?')
+            .all(email);
+        if (matches.length) {
+            if (matches.length !== 1 || matches[0].role !== 'agent' || !matches[0].agent_id)
+                return { agentId: null, issue: 'email_collision' };
+            known.add(matches[0].agent_id);
+        }
+        const profiles = db
+            .prepare('SELECT id FROM agents WHERE lower(trim(email))=?')
+            .pluck()
+            .all(email);
+        for (const id of profiles)
+            known.add(canonicalAgentId(db, id));
+    }
+    if (known.size > 1)
+        return { agentId: null, issue: 'mapping_conflict' };
+    const mappedElsewhere = (id) => db
+        .prepare(`SELECT 1 FROM external_agent_mappings WHERE source_system=? AND agent_id=?
+      AND status='confirmed' AND external_agent_id<>?`)
+        .get(SOURCE_SYSTEM, id, String(row.callsUserId));
+    if (known.size === 1) {
+        const [id] = known;
+        if (mapping?.status !== 'confirmed' && mappedElsewhere(id))
+            return { agentId: null, issue: 'mapping_conflict' };
+        return { agentId: id, issue: null };
     }
     const key = normalizeRosterName(row.fullName);
-    const named = db.prepare('SELECT id,name FROM agents').all()
+    const profiles = assignableAgents(db);
+    const named = profiles
         .filter((agent) => normalizeRosterName(agent.name) === key)
-        .filter(
-    // A profile already confirmed for another Calls user is a namesake, not this person.
-    (agent) => !db
-        .prepare(`SELECT 1 FROM external_agent_mappings WHERE source_system=? AND agent_id=?
-             AND status='confirmed' AND external_agent_id<>?`)
-        .get(SOURCE_SYSTEM, agent.id, String(row.callsUserId)));
-    if (named.length > 1)
+        .filter((agent) => !mappedElsewhere(agent.id));
+    const possible = possibleNameKey(row.fullName);
+    if (named.length > 1 ||
+        profiles.some((p) => p.id !== named[0]?.id && possibleNameKey(p.name) === possible))
         return { agentId: null, issue: 'ambiguous_name' };
+    // A name alone must never open a new login onto someone else's saved history.
+    if (named[0] &&
+        !db
+            .prepare("SELECT 1 FROM users WHERE agent_id=? AND role='agent' AND active=1")
+            .get(named[0].id))
+        return { agentId: null, issue: 'ambiguous_name' };
+    if (named[0] && row.email) {
+        const addresses = db
+            .prepare('SELECT email FROM users WHERE agent_id=? UNION SELECT email FROM agents WHERE id=?')
+            .pluck()
+            .all(named[0].id, named[0].id);
+        if (addresses.some((value) => value && value.trim().toLowerCase() !== row.email))
+            return { agentId: null, issue: 'mapping_conflict' };
+    }
     return { agentId: named[0]?.id ?? null, issue: null };
 }
 /** Idempotent: a profile, an agent account and a confirmed Calls-ID mapping for one directory user. */
@@ -40,8 +75,17 @@ export function provisionDirectoryUser(db, row, previous, ctx) {
         return { agentId: null, userId: null, userCreated: false, issue: found.issue };
     let agentId = found.agentId;
     if (!agentId) {
+        if (!row.active || !(row.email ?? row.derivedEmail))
+            return {
+                agentId: null,
+                userId: null,
+                userCreated: false,
+                issue: row.active ? 'username_not_ascii' : 'mapping_conflict',
+            };
         agentId = `calls-agent-${row.callsUserId}`;
-        db.prepare('INSERT OR IGNORE INTO agents (id,name,email,created_at) VALUES (?,?,?,?)').run(agentId, row.fullName, row.email ?? row.derivedEmail, ctx.nowMs);
+        if (db.prepare('SELECT 1 FROM agents WHERE id=?').get(agentId))
+            return { agentId: null, userId: null, userCreated: false, issue: 'mapping_conflict' };
+        db.prepare('INSERT INTO agents (id,name,email,created_at) VALUES (?,?,?,?)').run(agentId, row.fullName, row.email ?? row.derivedEmail, ctx.nowMs);
     }
     let issue = null;
     let userCreated = false;

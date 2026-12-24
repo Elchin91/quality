@@ -1,4 +1,4 @@
-const OBSERVED_OMNICHANNEL_ID = /^\d{10}\.\d{3,6}$/u;
+const OBSERVED_OMNICHANNEL_ID = /^\d{10}\.\d{3,7}$/u;
 /** Accepts the bounded dotted identifier shape observed in the live call source. */
 export function isObservedOmnichannelId(value) {
     return typeof value === 'string' && OBSERVED_OMNICHANNEL_ID.test(value);

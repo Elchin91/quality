@@ -20,6 +20,10 @@ import { lastDirectorySync } from '../callsDirectory/sync.js';
 import { callDirectionSql } from '../callsDirectory/groups.js';
 import { automationDailyStatus } from '../qaAutomation/dailyStatus.js';
 import { reconcileDailyDeliveries } from '../qaAutomation/dailyRepository.js';
+import { csatStatus } from '../qaAutomation/csatFeed.js';
+import { selectionStatus } from '../qaAutomation/samplingStatus.js';
+import { canonicalAgentSql, profileLinkMap } from '../users/profileLinks.js';
+import { ordinaryChatSourceSql } from '../chatQa/ratedSchema.js';
 const linkBody = z.object({ agent_id: z.string().min(1).max(128) }).strict();
 const settingBody = z.object({ enabled: z.boolean() }).strict();
 const personKey = z.string().min(1).max(250);
@@ -137,11 +141,14 @@ export function createQaAutomationRouter(db, options = {}) {
             const reviewerReadiness = listReviewerReadiness(db, reviewerOpenCap);
             const hasReviewer = reviewerReadiness.some((item) => item.ready);
             const channel = base.includes('chat-qa') ? 'chat' : 'call';
+            const selection = selectionStatus(db, now, bounds.date, channel);
+            const aliases = profileLinkMap(db);
             const operators = quota.map((item) => {
                 const chat = item.agentId
                     ? db
                         .prepare(`SELECT COUNT(*) count FROM source_interactions source
-                   WHERE source.agent_id=? AND source.eligibility_state='eligible'
+                   WHERE ${canonicalAgentSql(db, 'source.agent_id')}=? AND source.eligibility_state='eligible'
+                     AND ${ordinaryChatSourceSql(db, 'source')}
                      AND source.completed_at_utc>=? AND source.completed_at_utc<?
                      AND NOT EXISTS(SELECT 1 FROM chat_qa_tasks task
                        WHERE task.interaction_id=source.id AND task.status<>'cancelled')
@@ -151,7 +158,7 @@ export function createQaAutomationRouter(db, options = {}) {
                 const call = item.agentId
                     ? db
                         .prepare(`SELECT COUNT(*) count FROM call_source_records source
-                   WHERE source.agent_id=? AND source.eligibility_status='eligible'
+                   WHERE ${canonicalAgentSql(db, 'source.agent_id')}=? AND source.eligibility_status='eligible'
                      AND source.baku_date=? AND ${callDirectionSql(db, 'source')}
                      AND ${callDurationSql(db, 'source').sql}
                      AND NOT EXISTS(SELECT 1 FROM call_qa_tasks task
@@ -175,6 +182,7 @@ export function createQaAutomationRouter(db, options = {}) {
                                         : null;
                 return {
                     ...item,
+                    selection: selection(item),
                     available_chat: chat,
                     available_call: call,
                     shortfall_reason: shortfallReason,
@@ -197,8 +205,10 @@ export function createQaAutomationRouter(db, options = {}) {
             res.json({
                 enabled: getAutomationEnabled(db),
                 updated_at_ms: setting.updated_at_ms,
+                csat: csatStatus(db, now),
+                roster_reload_required: month >= '2026-12' && Boolean(snapshot?.people.some((p) => !p.leaveDates)),
                 month,
-                target: operators.length * 20,
+                target: operators.reduce((sum, item) => sum + item.target, 0),
                 completed: operators.reduce((sum, item) => sum + item.completed, 0),
                 open: operators.reduce((sum, item) => sum + item.open, 0),
                 due: operators.reduce((sum, item) => sum + item.due, 0),
@@ -211,7 +221,7 @@ export function createQaAutomationRouter(db, options = {}) {
                     }
                     : null,
                 operators,
-                agent_choices: db.prepare('SELECT id,name FROM agents ORDER BY name,id').all(),
+                agent_choices: db.prepare('SELECT id,name FROM agents ORDER BY name,id').all().filter((a) => !aliases.has(a.id)),
                 last_job: lastJob ?? null,
                 last_full_sync_job: daily.activated ? daily.full_sync : (lastFullSyncJob ?? null),
                 full_sync_verified: daily.full_sync_verified,

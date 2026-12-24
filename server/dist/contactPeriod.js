@@ -1,4 +1,5 @@
 import { hasQaColumn } from './qaPurpose.js';
+import { canonicalAgentSql } from './users/profileLinks.js';
 /** Strict calendar day; numeric legacy contact dates are epoch milliseconds in Baku. */
 export function validContactDateSql(value) {
     return `CASE
@@ -23,7 +24,7 @@ export function taskContactDateSql(db, channel, alias = 't') {
     const candidates = [];
     if (hasQaColumn(db, tasks, sourceKey) && hasQaColumn(db, sources, 'baku_date')) {
         const agentGuard = hasQaColumn(db, sources, 'agent_id') && hasQaColumn(db, tasks, 'agent_id')
-            ? ` AND contact_source.agent_id IS ${alias}.agent_id`
+            ? ` AND ${canonicalAgentSql(db, 'contact_source.agent_id')} IS ${canonicalAgentSql(db, alias + '.agent_id')}`
             : '';
         candidates.push(`(SELECT ${validContactDateSql('contact_source.baku_date')}
       FROM ${sources} contact_source WHERE contact_source.id=${alias}.${sourceKey}${agentGuard})`);
@@ -34,7 +35,7 @@ export function taskContactDateSql(db, channel, alias = 't') {
         hasQaColumn(db, tasks, 'agent_id')) {
         candidates.push(`(SELECT ${contactDateSql('contact_evaluation')} FROM evaluations contact_evaluation
       WHERE contact_evaluation.id=${alias}.evaluation_id
-        AND contact_evaluation.agent_id IS ${alias}.agent_id AND contact_evaluation.type='${channel}'
+        AND ${canonicalAgentSql(db, 'contact_evaluation.agent_id')} IS ${canonicalAgentSql(db, alias + '.agent_id')} AND contact_evaluation.type='${channel}'
         AND contact_evaluation.source_ref='${channel}-qa:'||${alias}.${sourceKey})`);
     }
     return candidates.length > 1 ? `COALESCE(${candidates.join(',')})` : (candidates[0] ?? 'NULL');

@@ -1,5 +1,7 @@
 import { normalizeM10V2NameKey as nameKey } from './parseV2.js';
 import { fingerprint } from './currentSnapshot.js';
+import { assignableAgents, possibleNameKey } from '../users/profileLinks.js';
+import { normalizeRosterName } from '../qaAutomation/types.js';
 export const tableExists = (db, name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 export function evaluationFact(e) {
     return {
@@ -38,6 +40,7 @@ const anchor = (fact) => fingerprint({
 });
 export function appFingerprint(row) {
     const { agent_name: _name, ...fields } = row;
+    void _name;
     return fingerprint(fields);
 }
 export const readEvaluation = (db, id) => db
@@ -78,6 +81,14 @@ function canUpdate(db, row, state) {
 }
 /** Read-only planning. Existing app rows never need to be removed for historical import. */
 export function planCurrentImport(db, parsed) {
+    const profiles = assignableAgents(db);
+    const originalNames = new Map(db.prepare('SELECT id,name FROM agents').all().map(({ id, name }) => [id, nameKey(name)]));
+    const keys = new Map(profiles.map(({ id, name }) => [nameKey(name), originalNames.get(id)]));
+    const comparable = (fact) => ({
+        ...fact,
+        agentName: keys.get(String(fact.agentName)) ?? fact.agentName,
+    });
+    const previousFact = (row) => comparable(storedFact(row));
     const all = db
         .prepare('SELECT e.*,a.name agent_name FROM evaluations e LEFT JOIN agents a ON a.id=e.agent_id')
         .all();
@@ -103,11 +114,11 @@ export function planCurrentImport(db, parsed) {
         conflicts.push({ sourceRef: 'legacy-m10', code: 'legacy_source_identity_requires_migration' });
     const grouped = new Map();
     for (const evaluation of parsed.evaluations) {
-        const key = `${evaluation.sourceSheetId}:${fingerprint(evaluationFact(evaluation))}`;
+        const key = `${evaluation.sourceSheetId}:${fingerprint(comparable(evaluationFact(evaluation)))}`;
         grouped.set(key, (grouped.get(key) ?? 0) + 1);
     }
     for (const evaluation of parsed.evaluations) {
-        const fact = evaluationFact(evaluation), hash = fingerprint(fact);
+        const fact = comparable(evaluationFact(evaluation)), hash = fingerprint(fact);
         const fail = (code) => conflicts.push({ sourceRef: evaluation.sourceRef, code });
         if (grouped.get(`${evaluation.sourceSheetId}:${hash}`) > 1) {
             fail('duplicate_source_facts');
@@ -117,7 +128,7 @@ export function planCurrentImport(db, parsed) {
             const meta = JSON.parse(String(row.source_metadata_json ?? '{}'));
             return meta.sheet_id === evaluation.sourceSheetId;
         });
-        const exact = candidates.filter((row) => fingerprint(storedFact(row)) === hash || byState.get(row.id)?.fact_fingerprint === hash);
+        const exact = candidates.filter((row) => fingerprint(previousFact(row)) === hash || byState.get(row.id)?.fact_fingerprint === hash);
         if (exact.length > 1) {
             fail('ambiguous_existing_facts');
             continue;
@@ -126,7 +137,7 @@ export function planCurrentImport(db, parsed) {
         if (!previous) {
             const linkedId = observed.get(evaluation.sourceRef);
             const atRow = candidates.find((row) => row.id === linkedId || row.source_ref === evaluation.sourceRef);
-            const identity = candidates.filter((row) => anchor(storedFact(row)) === anchor(fact));
+            const identity = candidates.filter((row) => anchor(previousFact(row)) === anchor(fact));
             if (identity.length > 1) {
                 fail('ambiguous_existing_identity');
                 continue;
@@ -143,7 +154,7 @@ export function planCurrentImport(db, parsed) {
         }
         const disposition = !previous
             ? 'inserted'
-            : fingerprint(storedFact(previous)) === hash
+            : fingerprint(previousFact(previous)) === hash
                 ? 'unchanged'
                 : 'updated';
         if (previous &&
@@ -167,9 +178,30 @@ export function planCurrentImport(db, parsed) {
         counts[disposition] += 1;
         entries.push({ evaluation, previous: previous ?? null, disposition, sourceRef, targetId });
     }
-    const profiles = db.prepare('SELECT id,name FROM agents').all();
-    for (const name of parsed.agents)
-        if (profiles.filter((row) => nameKey(row.name) === nameKey(name)).length > 1)
+    const byM10Name = new Map();
+    const byPossibleName = new Map();
+    const exactNames = new Set();
+    for (const profile of profiles) {
+        const key = nameKey(profile.name);
+        const possible = possibleNameKey(profile.name);
+        byM10Name.set(key, (byM10Name.get(key) ?? new Set()).add(profile.id));
+        byPossibleName.set(possible, (byPossibleName.get(possible) ?? new Set()).add(profile.id));
+        exactNames.add(normalizeRosterName(profile.name));
+    }
+    const pending = new Map();
+    for (const name of parsed.agents) {
+        const key = normalizeRosterName(name);
+        const matchingIds = byM10Name.get(nameKey(name));
+        const possible = possibleNameKey(name);
+        const similar = byPossibleName.get(possible);
+        const candidates = new Set([...(matchingIds ?? []), ...(similar ?? [])]);
+        if (candidates.size > 1)
             conflicts.push({ sourceRef: 'agents', code: 'ambiguous_operator_profiles' });
+        else if ((similar && !exactNames.has(key)) ||
+            (pending.has(possible) && pending.get(possible) !== key))
+            conflicts.push({ sourceRef: 'agents', code: 'unverified_operator_variant' });
+        if (!candidates.size)
+            pending.set(possible, key);
+    }
     return { counts, conflicts, entries };
 }

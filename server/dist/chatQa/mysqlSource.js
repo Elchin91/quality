@@ -1,7 +1,7 @@
 import mysql from 'mysql2/promise';
 import { boundedSqlLimit } from '../sourceSqlLimit.js';
 import { assertLaptopVpnRoute, monitorLaptopVpnRoute } from '../sourceVpnRoute.js';
-import { assertSourceEvidenceBudget, MAX_MESSAGES_PER_CONVERSATION } from './evidenceSecurity.js';
+import { mysqlConversation, mysqlRatedConversation, mysqlRatedRequests, } from './mysqlConversation.js';
 import { batchCatalogValues, CATALOG_LIMITS, readCatalogSiblingBatches, splitCatalogWindow, } from './sourceCatalog.js';
 import { allowsCorporateMysql } from './sourceConfig.js';
 import { sourceFailureAtStage, sourceDiagnosticFromError } from './sourceDiagnostics.js';
@@ -9,11 +9,11 @@ import { executeOwnedMysql } from './mysqlQuery.js';
 import { loadSourceAgentDirectory } from './sourceDirectory.js';
 import { normalizeConversationEvidence } from './sourceEvidence.js';
 import { summarizeMysqlIdentityRows, } from './mysqlIdentityDiagnostics.js';
-import { normalizeAgentUserId, normalizedAgentUserIds, requireConversationId, } from './sourceIdentity.js';
+import { normalizedAgentUserIds } from './sourceIdentity.js';
 import { APPROVED_CHAT_QUEUE_NAMES, isApprovedChatCatalogSeed } from './sourcePolicy.js';
 import { normalizeRequestId, validateSourceWindow } from './sourceRequestIdentity.js';
 import { REQUIRED_MYSQL_COLUMNS } from './sourceSchema.js';
-import { placeholders, sourceFailure, toBoolean, toDate } from './sourceClientMapping.js';
+import { placeholders, sourceFailure } from './sourceClientMapping.js';
 import * as aggregates from './sourceAggregates.js';
 import { MYSQL_CHAT_PROJECTION, MysqlChatIdentityError, mysqlChatRequestDifferences, mysqlChatRequests, normalizeReportId, publicMysqlChatRequest, sameMysqlChatRequest, } from './mysqlSourceRows.js';
 const CONNECT_TIMEOUT = 10_000;
@@ -349,6 +349,8 @@ export class MysqlChatSourceClient {
         }
     }
     async loadConversation(evidence) {
+        if (evidence.rated)
+            throw sourceFailure('conversation validation');
         let normalized;
         try {
             normalized = normalizeConversationEvidence(evidence);
@@ -364,48 +366,39 @@ export class MysqlChatSourceClient {
                 requests.some((request) => !normalized.requestIds.includes(request.requestId) ||
                     !isApprovedChatCatalogSeed(request)))
                 throw sourceFailure('conversation authorization');
-            const messageIds = aggregates.boundedMessageIds(requests, (item) => item.messageConversationId);
-            const [rows] = await this.pool.execute(`SELECT id, conversation_id AS conversationId, content, caption, created_time AS createdAt, owner, type,
-          user_id AS userId, CAST(is_deleted AS UNSIGNED) AS isDeleted,
-          CAST(is_edited AS UNSIGNED) AS isEdited, file_name AS fileName,
-          extension, service_message_id AS serviceMessageId
-         FROM omni.message WHERE conversation_id IN (${placeholders(messageIds)})
-         ORDER BY created_time ASC, id ASC LIMIT ${boundedSqlLimit(MAX_MESSAGES_PER_CONVERSATION + 1, MAX_MESSAGES_PER_CONVERSATION + 1)}`, messageIds);
-            if (rows.length > MAX_MESSAGES_PER_CONVERSATION)
-                throw sourceFailure('conversation size');
-            const translated = aggregates.translateAllowedMessageRows(rows, new Set(messageIds), normalized.conversationId);
-            if (!translated)
-                throw sourceFailure('conversation identity');
-            assertSourceEvidenceBudget(rows);
-            return {
-                conversationId: normalized.conversationId,
-                requests: requests.map(publicMysqlChatRequest),
-                messages: translated.map(mapMessage),
-            };
+            return await mysqlConversation(this.pool, requests, normalized.conversationId);
         }
         catch {
             throw sourceFailure('conversation query');
+        }
+    }
+    async listRatedRequests(ids, signal) {
+        try {
+            signal?.throwIfAborted();
+            await this.connect();
+            return (await mysqlRatedRequests(this.pool, ids, signal)).map((row) => ({
+                ...publicMysqlChatRequest(row),
+                messageConversationId: row.messageConversationId,
+            }));
+        }
+        catch (error) {
+            signal?.throwIfAborted();
+            throw sourceFailureAtStage(error, 'seed_query');
+        }
+    }
+    async loadRatedConversation(scope, signal) {
+        try {
+            signal?.throwIfAborted();
+            await this.connect();
+            return await mysqlRatedConversation(this.pool, scope, (rows) => this.addTopics(rows), signal);
+        }
+        catch (error) {
+            signal?.throwIfAborted();
+            throw sourceFailureAtStage(error, 'message_counts');
         }
     }
     async close() {
         this.closed = true;
         await this.invalidate();
     }
-}
-function mapMessage(row) {
-    return {
-        id: String(row.id),
-        conversationId: requireConversationId(row.conversationId),
-        content: row.content,
-        caption: row.caption,
-        createdAt: toDate(row.createdAt),
-        owner: row.owner,
-        type: row.type,
-        userId: normalizeAgentUserId(row.userId),
-        isDeleted: toBoolean(row.isDeleted),
-        isEdited: toBoolean(row.isEdited),
-        fileName: row.fileName,
-        extension: row.extension,
-        serviceMessageId: row.serviceMessageId === null ? null : String(row.serviceMessageId),
-    };
 }

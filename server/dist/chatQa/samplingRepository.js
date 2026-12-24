@@ -3,7 +3,12 @@ import { unusableSql } from '../qaUnusable/unusable.js';
 import { listReviewerReadiness } from '../reviewerAssignment/repository.js';
 import { candidateIsEligible, } from './assignment.js';
 import { taskContactDateSql } from '../contactPeriod.js';
+import { ordinaryChatSourceSql } from './ratedSchema.js';
+import { canonicalAgentSql } from '../users/profileLinks.js';
 const BAKU_OFFSET_MS = 4 * 60 * 60 * 1_000;
+// Older mapping backfills marked search-only M10 rows eligible with placeholder counts.
+export const unverifiedZeroCountsSql = `source_system='m10' AND message_counts_verified_at IS NULL
+  AND client_message_count=0 AND agent_message_count=0`;
 function parseStrings(value) {
     try {
         const parsed = JSON.parse(value);
@@ -16,6 +21,7 @@ function parseStrings(value) {
 /** The optional delivery date binds the last placeholder in this predicate. */
 export function availableChatSourceSql(db, deliveryDate) {
     return `${ordinarySourcePredicate(db, 'source_interactions')}
+    AND ${ordinaryChatSourceSql(db)}
     AND ${unusableSql(db, 'chat', 'source_interactions.id')}
     AND NOT EXISTS (SELECT 1 FROM chat_qa_tasks t
       WHERE t.interaction_id=source_interactions.id AND t.status<>'cancelled')
@@ -30,10 +36,11 @@ export function availableChatSourceSql(db, deliveryDate) {
 }
 export function availableChatCandidates(db, deliveryDate, day) {
     return db
-        .prepare(`SELECT id,conversation_id,agent_id,completed_at_utc,channels_json,
+        .prepare(`SELECT id,conversation_id,${canonicalAgentSql(db, 'source_interactions.agent_id')} agent_id,completed_at_utc,channels_json,
         external_agent_ids_json,eligibility_state
     FROM source_interactions WHERE eligibility_state='eligible' AND agent_id IS NOT NULL
       ${day ? 'AND completed_at_utc>=? AND completed_at_utc<?' : ''}
+      ${deliveryDate ? `AND NOT (${unverifiedZeroCountsSql})` : ''}
       AND ${availableChatSourceSql(db, deliveryDate)}`)
         .all(...(day ? [day.start, day.end] : []), ...(deliveryDate ? [deliveryDate] : []))
         .map((row) => ({

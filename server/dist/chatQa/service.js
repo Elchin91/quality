@@ -3,7 +3,7 @@ import { authorizeComplaintTask, } from '../complaints/taskAuthorization.js';
 import { ComplaintError } from '../complaints/types.js';
 import { AiReviewError, validateAiReview } from '../aiEvaluation/review.js';
 import { isUnusable } from '../qaUnusable/unusable.js';
-import { captureContactContext } from '../contactContext/context.js';
+import { ordinaryRemaining } from '../qaAutomation/sampleLog.js';
 import { recordAiReview } from '../aiEvaluation/persistence.js';
 import { calculateQaV2Score } from '../prompts/qaV2Scorecard.js';
 import { isCurrentChatDraft } from './aiDraft.js';
@@ -11,23 +11,14 @@ import { operatorChannelCapacity, operatorMonthlyCapacity, quotaFor, } from '../
 import { deliveryItemExists, recordDeliveryItem } from '../qaAutomation/dailyRepository.js';
 import { enqueueQaRefill } from '../jobs/qaRefill.js';
 import { bakuReviewDay, previousBakuDay } from '../qaAutomation/reviewWindow.js';
-import { CHAT_EVIDENCE_HASH_VERSION, normalizeConversation, } from './normalize.js';
+import { CHAT_EVIDENCE_HASH_VERSION } from './normalize.js';
 import { retainedTranscriptInterval } from './schema.js';
-import { persistedConversationEvidence } from './sourceEvidenceStore.js';
+import { checkTaskScope, complaintCatalog, prepareTaskEvidence, } from './taskEvidence.js';
 import { effectiveEvaluationTranscript } from './retention.js';
 import { assignmentExplanation, reviewerReadiness, selectReviewerAndAdvance, } from '../reviewerAssignment/repository.js';
 import { ChatQaServiceError, addBakuCalendarDays, boundedText, fail, idFrom, invalidateRunningDraft, insertEvent, jsonArray, notify, nowFrom, ownedTask, policy, requireAdmin, resolveEvaluatedAgent, runImmediate, task, validateConversation, validatedCriteria, validatedNotes, } from './serviceSupport.js';
 export { cancelTask, reassignTask, startTask } from './taskLifecycle.js';
 export { ChatQaServiceError, addBakuCalendarDays, } from './serviceSupport.js';
-function complaintCatalog(input, row, normalized) {
-    return input.complaint && row.message_counts_verified_at == null
-        ? {
-            ...row,
-            client_message_count: normalized.clientMessageCount,
-            agent_message_count: normalized.agentMessageCount,
-        }
-        : row;
-}
 async function createTask(input) {
     if (input.db.inTransaction)
         fail('task_state_conflict');
@@ -36,39 +27,7 @@ async function createTask(input) {
         authorizeComplaintTask(input.db, input.complaint);
     else if (input.assignmentOrigin === 'manual')
         requireAdmin(input.db, input.actorUserId ?? '');
-    const initial = input.db
-        .prepare('SELECT * FROM source_interactions WHERE id=?')
-        .get(input.interactionId);
-    if (!initial)
-        fail('not_found', 404);
-    const evidence = persistedConversationEvidence(input.db, initial.id, initial.conversation_id);
-    if (!evidence)
-        fail('source_unavailable');
-    let normalized;
-    try {
-        const loaded = await input.source.loadConversation(evidence);
-        const counted = input.complaint && initial.message_counts_verified_at == null
-            ? normalizeConversation(loaded)
-            : null;
-        normalized = normalizeConversation(loaded, {
-            clientMeaningfulMessageCount: counted?.clientMessageCount ?? initial.client_message_count,
-            agentMeaningfulMessageCount: counted?.agentMessageCount ?? initial.agent_message_count,
-            distinctAgentCount: jsonArray(initial.external_agent_ids_json).length,
-        });
-        validateConversation(complaintCatalog(input, initial, normalized), normalized);
-    }
-    catch (error) {
-        if (error instanceof ChatQaServiceError || error instanceof ComplaintError)
-            throw error;
-        fail('source_unavailable');
-    }
-    const now = nowFrom(input.clock);
-    await captureContactContext(input.db, input.source.contactContext, {
-        channel: 'chat',
-        sourceId: initial.id,
-        requestIds: evidence.requestIds,
-        nowMs: now.getTime(),
-    }, input.signal);
+    const { normalized, now, evidence } = await prepareTaskEvidence(input);
     if (input.signal?.aborted)
         fail('task_state_conflict');
     try {
@@ -125,6 +84,7 @@ async function createTask(input) {
                 fail('reviewer_unavailable');
             const explanation = assignmentExplanation(input.assignmentOrigin, selectedReviewer);
             const agentId = resolveEvaluatedAgent(input.db, normalized, input.evaluatedAgentId);
+            checkTaskScope(input.db, interaction, evidence, normalized, agentId);
             if (input.complaint && agentId !== input.complaint.agentId)
                 fail('mapping_required');
             if (!input.complaint &&
@@ -140,12 +100,24 @@ async function createTask(input) {
                     interaction.completed_at_utc >= reviewDay.end)
                     fail('source_unavailable');
             }
-            if (input.assignmentOrigin === 'automatic' &&
-                input.enforceRosterQuota &&
-                !quotaFor(input.db, agentId, now, 'chat', input.reviewDate).allowed)
-                fail('duplicate_task');
+            if (input.assignmentOrigin === 'automatic' && input.enforceRosterQuota) {
+                const quota = quotaFor(input.db, agentId, now, 'chat', input.reviewDate);
+                if (!quota.allowed ||
+                    (!input.beforeTaskInsert &&
+                        ordinaryRemaining(input.db, quota, input.reviewDate, now.getTime()) <= 0))
+                    fail('duplicate_task');
+            }
             const taskId = idFrom(input.createId);
             const nowMs = now.getTime();
+            const context = {
+                agentId,
+                interactionId: interaction.id,
+                taskId,
+                contactDate: interaction.baku_date,
+                createdAt: nowMs,
+                ...(evidence.rated ? { requestId: evidence.rated.requestId } : {}),
+            };
+            input.beforeTaskInsert?.(input.db, context);
             input.db
                 .prepare(`UPDATE source_interactions SET agent_id=?,client_message_count=?,agent_message_count=?,
         attachment_count=?,content_hash=?,content_hash_version=?,transcript_json=?,
@@ -157,6 +129,7 @@ async function createTask(input) {
          assignment_reason,assignment_explanation,deadline_at,assigned_at,created_at,updated_at,purpose)
         VALUES (?,?,?,?,?,'assigned',?,?,?,?,?,?,?,?)`)
                 .run(taskId, interaction.id, agentId, selectedReviewer.userId, input.assignmentOrigin, settings.version, reason, explanation, addBakuCalendarDays(now, settings.sla_days).getTime(), nowMs, nowMs, nowMs, input.complaint ? 'complaint' : 'regular');
+            input.afterTaskInsert?.(input.db, context);
             insertEvent(input.db, input.createId, taskId, input.actorUserId ?? null, 'assigned', null, 'assigned', reason, {
                 assignment_explanation: explanation,
                 open_workload: selectedReviewer.openWorkload,

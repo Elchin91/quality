@@ -99,17 +99,25 @@ export function recordDeliveryItem(db, date, channel, source, task) {
         return;
     if (!db.inTransaction)
         throw new Error('delivery checkpoint requires transaction');
-    db.prepare(`INSERT OR IGNORE INTO qa_daily_delivery_items(review_date,channel,source_id,task_id,outcome)
-    VALUES (?,?,?,?,?)`).run(date, channel, source, task, task ? 'assigned' : 'skipped');
+    db.prepare(`INSERT INTO qa_daily_delivery_items(review_date,channel,source_id,task_id,outcome)
+    VALUES (?,?,?,?,?)
+    ON CONFLICT(review_date,channel,source_id) DO UPDATE SET task_id=excluded.task_id,outcome='assigned'
+    WHERE qa_daily_delivery_items.outcome='skipped' AND qa_daily_delivery_items.task_id IS NULL
+      AND excluded.outcome='assigned' AND EXISTS(
+        SELECT 1 FROM qa_daily_deliveries d WHERE d.review_date=excluded.review_date
+        AND d.channel=excluded.channel AND d.status='assigning')`).run(date, channel, source, task, task ? 'assigned' : 'skipped');
     db.prepare(`UPDATE qa_daily_deliveries SET assigned_count=(SELECT COUNT(*) FROM qa_daily_delivery_items
     WHERE review_date=? AND channel=? AND outcome='assigned') WHERE review_date=? AND channel=?`).run(date, channel, date, channel);
 }
-export function deliveryItemExists(db, date, channel, source) {
+export function deliveryItemExists(db, date, channel, source, allowSkipped = false) {
     return Boolean(date &&
         db
-            .prepare(`SELECT 1 FROM qa_daily_delivery_items
-    WHERE review_date=? AND channel=? AND source_id=?`)
-            .get(date, channel, source));
+            .prepare(`SELECT 1 FROM qa_daily_delivery_items i
+    WHERE review_date=? AND channel=? AND source_id=?
+      AND NOT (? AND i.outcome='skipped' AND i.task_id IS NULL AND EXISTS(
+        SELECT 1 FROM qa_daily_deliveries d WHERE d.review_date=i.review_date
+        AND d.channel=i.channel AND d.status='assigning'))`)
+            .get(date, channel, source, Number(allowSkipped)));
 }
 /** Reconciliation never allocates work; only unfinished source deliveries can enqueue jobs. */
 export function reconcileDailyDeliveries(db, now) {

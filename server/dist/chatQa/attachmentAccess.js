@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ChatAttachmentError, } from './attachmentClient.js';
 import { safeTranscript } from './http.js';
 import { CHAT_EVIDENCE_HASH_VERSION, attachmentLocatorForTranscriptIndex, legacyConversationContentHash, normalizeConversation, } from './normalize.js';
-import { persistedConversationEvidence } from './sourceEvidenceStore.js';
+import { loadChatEvidence, persistedConversationEvidence } from './sourceEvidenceStore.js';
 import { effectiveTranscriptJson } from './retention.js';
 import { evaluationAttachmentTask } from './evaluationAttachmentAuthorization.js';
 function actor(input) {
@@ -186,15 +186,17 @@ export function createChatAttachmentAccess(dependencies) {
         const retainedEntry = retained?.[input.transcriptIndex];
         if (!retainedEntry || retainedEntry.kind !== 'attachment')
             return fail('not_found', 404);
-        const source = await dependencies.source();
-        if (!source || !dependencies.client)
-            return fail('source_unavailable', 503);
         const evidence = persistedConversationEvidence(dependencies.db, initial.interactionId, initial.conversationId);
         if (!evidence)
             return fail('source_unavailable', 503);
+        const source = evidence.rated && dependencies.ratedSource
+            ? await dependencies.ratedSource()
+            : await dependencies.source();
+        if (!source || !dependencies.client)
+            return fail('source_unavailable', 503);
         let loaded;
         try {
-            loaded = await source.loadConversation(evidence);
+            loaded = await loadChatEvidence(source, evidence, evidence.rated ? input.signal : undefined);
         }
         catch {
             return fail('source_unavailable', 503);

@@ -2,8 +2,10 @@ import { purgeExpiredAiPayloads } from '../aiEvaluation/runPayloads.js';
 import { nanoid } from 'nanoid';
 import { sampleAutomaticTasks } from './assignment.js';
 import { samplingInput } from './samplingRepository.js';
+import { ordinaryRemaining } from '../qaAutomation/sampleLog.js';
 import { verifyPendingForReviewDay } from './pendingVerification.js';
-import { createAutomaticTask } from './service.js';
+import { createAutomaticTask, ChatQaServiceError, } from './service.js';
+import { logger } from '../logger.js';
 import { purgeExpiredAppEvents, writeAppEventIfReady } from '../realtime/appEvents.js';
 import { bakuReviewDay, previousBakuDay } from '../qaAutomation/reviewWindow.js';
 import { syncPreviousDay } from './dailySync.js';
@@ -200,8 +202,8 @@ export async function runChatQaCycle(input) {
         let syncStatus = null;
         let catalogQueued = false;
         let moreWork = false;
-        let assignmentFailures = 0;
-        let syncError;
+        let cycleError;
+        let taskError;
         if (settings.enabled === 1 || input.rosterMode) {
             if (input.signal?.aborted)
                 throw new Error('job aborted');
@@ -209,7 +211,7 @@ export async function runChatQaCycle(input) {
                 ? { status: null, queued: false }
                 : await syncPreviousDay({ ...input, clock });
             syncStatus = catalog.status;
-            syncError = catalog.errorCode;
+            cycleError = catalog.errorCode;
             catalogQueued = catalog.queued;
             assertSchedulerLease(input.db, runId, leaseGeneration, nowFrom(clock).getTime());
             if (!catalogQueued &&
@@ -220,11 +222,17 @@ export async function runChatQaCycle(input) {
                 const roster = input.rosterMode
                     ? listRosterQuota(input.db, now, input.reviewDate).filter((row) => row.allowed && row.agentId && row.channel !== 'call')
                     : undefined;
-                const rosterRemaining = roster && new Map(roster.map((row) => [row.agentId, row.remaining]));
+                const rosterRemaining = roster &&
+                    new Map(roster
+                        .map((row) => [
+                        row.agentId,
+                        ordinaryRemaining(input.db, row, input.reviewDate, now.getTime()),
+                    ])
+                        .filter(([, remaining]) => remaining > 0));
                 const reviewDay = input.reviewDate ? bakuReviewDay(input.reviewDate) : previousBakuDay(now);
                 const verification = await verifyPendingForReviewDay(input, reviewDay, now, rosterRemaining);
-                if (input.deliveryDate)
-                    assignmentFailures += verification.failed;
+                if (input.deliveryDate && verification.failed)
+                    cycleError = verification.errorCode ?? 'source_unavailable';
                 moreWork = Boolean(input.deliveryDate && verification.moreWork);
                 const sampled = samplingInput(input.db, new Date(reviewDay.start), input.deliveryDate, reviewDay);
                 const proposals = sampleAutomaticTasks({
@@ -257,13 +265,19 @@ export async function runChatQaCycle(input) {
                         });
                         tasksCreated += 1;
                     }
-                    catch {
+                    catch (error) {
+                        input.signal?.throwIfAborted();
                         if (input.deliveryDate)
-                            assignmentFailures++;
+                            taskError ??=
+                                error instanceof ChatQaServiceError ? error.code : sourceDiagnosticFromError(error);
                         // Existing assignments remain committed while unfinished candidates can retry.
                     }
                 }
             }
+        }
+        if (taskError) {
+            logger.warn({ errorCode: taskError }, 'chat automatic task creation failed');
+            cycleError ??= taskError;
         }
         const sla = input.includeMaintenance === false
             ? { dueSoon: 0, overdue: 0 }
@@ -272,12 +286,10 @@ export async function runChatQaCycle(input) {
         if (input.includeMaintenance !== false)
             purgeExpiredAppEvents(input.db, nowFrom(clock).getTime());
         result = {
-            status: !assignmentFailures && (syncStatus === null || syncStatus === 'succeeded')
-                ? 'succeeded'
-                : 'failed',
+            status: !cycleError && (syncStatus === null || syncStatus === 'succeeded') ? 'succeeded' : 'failed',
             ...(catalogQueued ? { syncStatus: 'queued' } : syncStatus === null ? {} : { syncStatus }),
             tasksCreated,
-            ...(syncError ? { errorCode: syncError } : {}),
+            ...(cycleError ? { errorCode: cycleError } : {}),
             ...(input.deliveryDate ? { moreWork } : {}),
             sla,
             purged,

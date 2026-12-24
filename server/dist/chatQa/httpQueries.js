@@ -8,6 +8,8 @@ import { sanitizeReviewerActivityReason } from './evidenceSecurity.js';
 import { effectiveTranscriptJson } from './retention.js';
 import { chatAiDraftStatus } from './aiDraft.js';
 import { retainedTranscriptInterval } from './schema.js';
+import { ordinaryChatSourceSql } from './ratedSchema.js';
+import { reviewerCsatFields, reviewerCsatSql } from '../qaAutomation/reviewerCsat.js';
 import { configuredDefaultCapacity, reviewerReadiness, reviewerReadinessMap, } from '../reviewerAssignment/repository.js';
 export { listSyncRuns, listMappings } from './adminTableQueries.js';
 function add(filters, args, clause, value) {
@@ -63,7 +65,7 @@ function interactionDto(db, row) {
     };
 }
 export function listInteractions(db, input) {
-    const filters = ['1=1'];
+    const filters = [ordinaryChatSourceSql(db, 'si')];
     const args = [];
     add(filters, args, 'si.baku_date>=?', input.from);
     add(filters, args, 'si.baku_date<=?', input.to);
@@ -190,6 +192,7 @@ function taskDto(row, admin, assignment = null) {
             : undefined,
         assignment_origin: row.assignment_origin,
         assignment_explanation: row.assignment_explanation,
+        ...(!admin && reviewerCsatFields(row.csat_rating)),
         status: row.status,
         deadline_at: row.deadline_at,
         contact_started_at: contact.startedAt,
@@ -223,8 +226,7 @@ export function listAdminTasks(db, input, now) {
     const from = `FROM chat_qa_tasks tasks JOIN source_interactions si ON si.id=tasks.interaction_id
     JOIN agents ON agents.id=tasks.agent_id JOIN users reviewer ON reviewer.id=tasks.reviewer_user_id`;
     const where = `WHERE ${filters.join(' AND ')}`;
-    const total = db.prepare(`SELECT COUNT(*) count ${from} ${where}`).get(...args)
-        .count;
+    const total = db.prepare(`SELECT COUNT(*) count ${from} ${where}`).get(...args).count;
     const rows = db
         .prepare(`SELECT tasks.*,agents.name agent_name,reviewer.name reviewer_name,
      reviewer.active reviewer_active,reviewer.must_change_password reviewer_must_change_password,
@@ -248,6 +250,7 @@ export function listReviewerTasks(db, reviewerId, input, now) {
         .count;
     const rows = db
         .prepare(`SELECT tasks.*,agents.name agent_name,si.channels_json,si.client_message_count,
+     ${reviewerCsatSql(db, 'chat')},
      si.agent_message_count,si.transcript_json,si.completed_at_utc closed_at_utc ${from}
      ORDER BY tasks.deadline_at,tasks.id LIMIT ? OFFSET ?`)
         .all(...args, input.page_size, (input.page - 1) * input.page_size);
@@ -271,6 +274,7 @@ export function listReviewerTasks(db, reviewerId, input, now) {
 export function reviewerTaskDetail(db, taskId, reviewerId, now = Date.now()) {
     const row = db
         .prepare(`SELECT tasks.*,agents.name agent_name,si.channels_json,si.client_message_count,
+     ${reviewerCsatSql(db, 'chat')},
      si.agent_message_count,si.attachment_count,si.transcript_json,si.completed_at_utc closed_at_utc
      FROM chat_qa_tasks tasks JOIN source_interactions si ON si.id=tasks.interaction_id
      JOIN agents ON agents.id=tasks.agent_id WHERE tasks.id=? AND tasks.reviewer_user_id=?`)

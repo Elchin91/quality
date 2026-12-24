@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { db } from '../db.js';
+import { canonicalAgentSql } from '../users/profileLinks.js';
 import { buildAnalyticsDashboard } from '../analytics/dashboard.js';
 import { buildReviewerStatistics, reviewerStatisticsWindow, } from '../analytics/reviewerStatistics.js';
 import { parseAnalyticsFilters } from '../analytics/filters.js';
@@ -52,8 +53,9 @@ export function createAnalyticsRouter(database) {
                 COALESCE(SUM(${businessDateSql()} IS NULL),0) AS unknown_contact_date_count
            FROM evaluations e ${projection.joins} ${where}`)
             .get();
+        const agentId = canonicalAgentSql(database, 'e.agent_id');
         const activeAgents = database
-            .prepare(`SELECT COUNT(DISTINCT e.agent_id) AS c FROM evaluations e ${projection.joins}
+            .prepare(`SELECT COUNT(DISTINCT ${agentId}) AS c FROM evaluations e ${projection.joins}
            WHERE e.agent_id IS NOT NULL ${andKind}`)
             .get();
         const today = bakuDate(Date.now());
@@ -69,8 +71,8 @@ export function createAnalyticsRouter(database) {
             .prepare(`SELECT a.id, a.name,
                 COUNT(e.id) AS eval_count,
                 COALESCE(AVG(${effectiveScore}), 0) AS avg_score
-           FROM agents a
-           LEFT JOIN evaluations e ON e.agent_id = a.id
+           FROM evaluations e
+           JOIN agents a ON a.id=${agentId}
            ${projection.joins}
            ${where}
            GROUP BY a.id

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { APPEAL_ACCOUNTS } from '../appealAccounts.js';
 import { normalizeRosterName } from '../qaAutomation/types.js';
 import { normalizeAlias } from '../appeals/assignment.js';
+import { possibleNameKey, profileLinkMap } from './profileLinks.js';
 const directorySchema = z
     .array(z.object({
     id: z.number().int().positive(),
@@ -47,13 +48,14 @@ export function planUserProvisioning(db, options = {}) {
         throw new Error('invalid user directory');
     const directoryNames = grouped(directory, (row) => normalizeRosterName(`${row.firstName} ${row.lastName}`));
     const directoryEmails = grouped(directory.filter((row) => row.email?.trim()), (row) => normalizeEmail(row.email));
-    const agents = db.prepare('SELECT id,name,email FROM agents ORDER BY id').all();
+    const retired = profileLinkMap(db);
+    const agents = db.prepare('SELECT id,name,email FROM agents ORDER BY id').all().filter((agent) => !retired.has(agent.id));
     const users = db
         .prepare('SELECT id,email,name,role,agent_id,active FROM users ORDER BY id')
         .all();
     if (agents.length > 10_000 || users.length > 20_000)
         throw new Error('provisioning population too large');
-    const agentNames = grouped(agents, (row) => normalizeRosterName(row.name));
+    const agentNames = grouped(agents, (row) => possibleNameKey(row.name));
     const userEmails = grouped(users, (row) => normalizeEmail(row.email));
     const entries = agents.map((agent) => {
         const entry = {
@@ -81,8 +83,7 @@ export function planUserProvisioning(db, options = {}) {
             return entry;
         }
         const matches = directoryNames.get(normalizeRosterName(agent.name)) ?? [];
-        if (matches.length > 1 ||
-            (!entry.email && (agentNames.get(normalizeRosterName(agent.name))?.length ?? 0) > 1))
+        if (matches.length > 1 || (agentNames.get(possibleNameKey(agent.name))?.length ?? 0) > 1)
             blocked(entry, 'ambiguous_directory_identity');
         else if (matches.length === 1) {
             const match = matches[0];

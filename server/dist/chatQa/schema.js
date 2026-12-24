@@ -1,6 +1,7 @@
 import { migrateQaComplaintPurpose } from '../qaPurpose.js';
 import { createReviewerAssignmentSchema } from '../reviewerAssignment/repository.js';
 import { createManualChatSyncSchema } from './manualSyncSchema.js';
+import { createRatedChatSchema } from './ratedSchema.js';
 export const CHAT_SYNC_LEASE_MS = 10 * 60 * 1_000;
 export const CHAT_SCHEDULER_LEASE_MS = 10 * 60 * 1_000;
 const SYNC_LEASE_EXPIRED = 'Chat synchronization lease expired';
@@ -359,5 +360,6 @@ export function createChatQaSchema(db, clock = () => new Date()) {
         db.exec('ALTER TABLE source_interactions ADD COLUMN customer_contact TEXT');
     }
     migrateQaComplaintPurpose(db);
+    createRatedChatSchema(db);
     db.prepare('INSERT OR IGNORE INTO chat_sampling_policy (id, updated_at) VALUES (1, ?)').run(now);
 }

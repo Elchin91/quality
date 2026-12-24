@@ -1,5 +1,5 @@
 import { parseCsv } from './csv.js';
-import { normalizeRosterName, } from './types.js';
+import { LEAVE_POLICY_START, normalizeRosterName, } from './types.js';
 function dayFromCell(value) {
     const cell = value.trim();
     let year;
@@ -51,6 +51,12 @@ function sourceIdentity(id, name) {
 }
 function parseShift(value, date) {
     const cell = value.trim().normalize('NFKC');
+    if (date.slice(0, 7) >= LEAVE_POLICY_START) {
+        if (/^(paid|vacation|отпуск)$/iu.test(cell))
+            return 'leave';
+        if (/^больничный$/iu.test(cell))
+            return null;
+    }
     if (!cell || /^(off|vacation|army|бюллетень|отпуск|выходной|x|-|—)$/iu.test(cell))
         return null;
     const match = /^(\d{1,2}):([0-5]\d)\s*[-–—]\s*(\d{1,2}):([0-5]\d)$/u.exec(cell);
@@ -132,18 +138,28 @@ export function parseRosterCsv(csv, month) {
             throw new Error('duplicate roster identity');
         keys.add(identity.key);
         const shifts = [];
+        const leaveDates = [];
         const invalidShiftDates = [];
         for (const { index, date } of dates) {
             try {
                 const shift = parseShift(row[index] ?? '', date);
-                if (shift)
+                if (shift === 'leave')
+                    leaveDates.push(date);
+                else if (shift)
                     shifts.push(shift);
             }
             catch {
                 invalidShiftDates.push(date);
             }
         }
-        people.push({ ...identity, name, channel: section, shifts, invalidShiftDates });
+        people.push({
+            ...identity,
+            name,
+            channel: section,
+            shifts,
+            invalidShiftDates,
+            ...(month >= LEAVE_POLICY_START ? { leaveDates } : {}),
+        });
         if (section === 'mixed')
             seenMixed = true;
     }

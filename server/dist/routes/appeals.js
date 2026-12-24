@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { db } from '../db.js';
+import { canonicalAgentSql, relatedAgentIds } from '../users/profileLinks.js';
 import { requireAgent, requireRole } from '../auth.js';
 import { AppealService } from '../appeals/service.js';
 import { normalizeAlias, reassignmentOptions } from '../appeals/assignment.js';
@@ -93,14 +94,13 @@ appealsRouter.post('/me/evaluations/:id/appeals', requireAgent, (req, res) => {
     }
 });
 appealsRouter.get('/me/appeals', requireAgent, (req, res) => {
-    const rows = list('SELECT * FROM appeals WHERE agent_id=? ORDER BY created_at DESC', [
-        req.agentId,
-    ]);
+    const ids = relatedAgentIds(db, req.agentId);
+    const rows = list(`SELECT * FROM appeals WHERE agent_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC`, ids);
     res.json({ items: rows.map(serializeAgentAppeal) });
 });
 appealsRouter.get('/me/appeals/:id', requireAgent, (req, res) => {
     const row = db
-        .prepare('SELECT * FROM appeals WHERE id=? AND agent_id=?')
+        .prepare(`SELECT * FROM appeals WHERE id=? AND ${canonicalAgentSql(db, 'appeals.agent_id')}=?`)
         .get(req.params.id, req.agentId);
     if (!row)
         return res.status(404).json({ error: 'not_found', code: 'not_found' });
@@ -197,11 +197,14 @@ appealsRouter.get('/appeals/admin', requireRole('admin'), (req, res) => {
     if (!parsed.success)
         return res.status(400).json({ error: 'invalid_input', code: 'invalid_input' });
     const { page, limit, scope, status, agent_id: agentId } = parsed.data;
+    const operatorId = canonicalAgentSql(db, 'p.agent_id');
+    const countArgs = agentId ? relatedAgentIds(db, agentId) : [];
+    const idFilter = `p.agent_id IN (${countArgs.map(() => '?').join(',')})`;
     const conditions = [];
     const args = [];
     if (agentId) {
-        conditions.push('p.agent_id=?');
-        args.push(agentId);
+        conditions.push(idFilter);
+        args.push(...countArgs);
     }
     if (status) {
         conditions.push('p.status=?');
@@ -219,20 +222,19 @@ appealsRouter.get('/appeals/admin', requireRole('admin'), (req, res) => {
         .prepare(`SELECT p.id,p.evaluation_id,p.agent_id,p.reason,p.status,p.created_at,
     p.updated_at,p.resolved_at,a.name agent_name, ${reviewerNames},
     e.type,e.status AS evaluation_status,e.source_ref,e.source_metadata_json
-    ${adminJoins} LEFT JOIN agents a ON a.id=p.agent_id ${where}
+    ${adminJoins} LEFT JOIN agents a ON a.id=${operatorId} ${where}
     ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?`)
         .all(...args, limit, (page - 1) * limit);
-    const countWhere = agentId ? 'WHERE agent_id=?' : '';
-    const countArgs = agentId ? [agentId] : [];
+    const countWhere = agentId ? `WHERE ${idFilter}` : '';
     const counts = db
         .prepare(`SELECT
     sum(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END) active,
     sum(CASE WHEN resolved_at IS NOT NULL THEN 1 ELSE 0 END) history
-    FROM appeals ${countWhere}`)
+    FROM appeals p ${countWhere}`)
         .get(...countArgs);
     const operators = db
-        .prepare(`SELECT DISTINCT p.agent_id id,COALESCE(a.name,p.agent_id) name
-    FROM appeals p LEFT JOIN agents a ON a.id=p.agent_id ORDER BY name`)
+        .prepare(`SELECT DISTINCT ${operatorId} id,COALESCE(a.name,p.agent_id) name
+    FROM appeals p LEFT JOIN agents a ON a.id=${operatorId} ORDER BY name`)
         .all();
     return res.json({
         items: items.map(withAppealSummaryContact(db)),

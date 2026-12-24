@@ -4,6 +4,7 @@ import { businessDateSql, effectiveEvaluationProjection } from '../effectiveEval
 import { decodeAgentEvaluation } from '../evaluationSerialization.js';
 import { historicalEvaluationContact } from '../contactContext/evaluationContact.js';
 import { evaluationListOrdering } from '../evaluationListOrdering.js';
+import { canonicalAgentSql } from '../users/profileLinks.js';
 export function historyActor(db, id) {
     return db
         .prepare(`SELECT id,role,agent_id FROM users WHERE id=? AND active=1
@@ -61,7 +62,7 @@ export function historicalRows(db, actor, filters = {}) {
     ];
     const args = [];
     if (actor.role === 'agent') {
-        conditions.push('e.agent_id=?');
+        conditions.push(`${canonicalAgentSql(db, 'e.agent_id')}=?`);
         args.push(actor.agent_id);
     }
     if (filters.id) {
@@ -83,7 +84,7 @@ export function historicalRows(db, actor, filters = {}) {
     const order = evaluationListOrdering(db, filters);
     const rows = db
         .prepare(`${order.prefix} SELECT ${select},a.name AS agent_name,${businessDateSql()} AS business_date
-    FROM evaluations e JOIN agents a ON a.id=e.agent_id ${projection.joins} ${order.join}
+    FROM evaluations e JOIN agents a ON a.id=${canonicalAgentSql(db, 'e.agent_id')} ${projection.joins} ${order.join}
     WHERE ${conditions.join(' AND ')} ORDER BY ${order.by}`)
         .all(...order.args, ...args);
     if (actor.role === 'admin')

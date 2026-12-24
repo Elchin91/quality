@@ -1,0 +1,32 @@
+services:
+  feed:
+    image: "${QUALITY_FEED_IMAGE:?}"
+    pull_policy: never
+    command: [node, server/dist/qaAutomation/csatProjection.js, --serve]
+    init: true
+    restart: unless-stopped
+    user: "${QUALITY_FEED_USER:?}"
+    group_add: ["21001"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: "${QUALITY_FEED_SOURCE:?}"
+        target: /source
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${QUALITY_FEED_OUTPUT:?}"
+        target: /output
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, node, server/dist/qaAutomation/csatProjection.js, --health]
+      interval: 60s
+      timeout: 10s
+      retries: 2
+      start_period: 10s
+    logging:
+      driver: json-file
+      options: {max-size: "1m", max-file: "2"}

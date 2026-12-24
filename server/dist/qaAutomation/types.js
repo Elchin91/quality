@@ -1,4 +1,5 @@
 export const MONTHLY_EVALUATION_TARGET = 20;
+export const LEAVE_POLICY_START = '2026-12';
 export const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60 * 1_000;
 /** An uploaded month schedule covers its month plus the next month's first-day carry-over. */
 export const MAX_UPLOADED_SNAPSHOT_AGE_MS = 62 * 24 * 60 * 60 * 1_000;
@@ -46,11 +47,30 @@ export function shiftEndMs(shift) {
         throw new Error('invalid zero-length roster shift');
     return start + durationMinutes * 60_000;
 }
-export function cumulativeShiftTarget(shifts, nowMs) {
+export function monthlyEvaluationTarget(month, leaveDates = []) {
+    const { start, end } = bakuMonthBounds(month);
+    if (month < LEAVE_POLICY_START || !leaveDates.length)
+        return MONTHLY_EVALUATION_TARGET;
+    const days = (end - start) / 86_400_000;
+    const leave = new Set(leaveDates);
+    for (const date of leave) {
+        if (!date.startsWith(month + '-') ||
+            !/^\d{4}-\d\d-\d\d$/.test(date) ||
+            Number(date.slice(-2)) < 1 ||
+            Number(date.slice(-2)) > days)
+            throw new RangeError('invalid roster leave date');
+    }
+    return 2 * leave.size > days
+        ? Math.round((MONTHLY_EVALUATION_TARGET * (days - leave.size)) / days)
+        : MONTHLY_EVALUATION_TARGET;
+}
+export function cumulativeShiftTarget(shifts, nowMs, target = MONTHLY_EVALUATION_TARGET) {
     if (!shifts.length)
         return 0;
     if (!Number.isSafeInteger(nowMs) || nowMs < 0)
         throw new RangeError('invalid clock');
+    if (!Number.isInteger(target) || target < 0 || target > MONTHLY_EVALUATION_TARGET)
+        throw new RangeError('invalid monthly target');
     const begun = shifts.filter((shift) => shiftStartMs(shift) <= nowMs).length;
-    return Math.ceil((MONTHLY_EVALUATION_TARGET * begun) / shifts.length);
+    return Math.ceil((target * begun) / shifts.length);
 }

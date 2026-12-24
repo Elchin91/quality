@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { attachmentPreviewBehavior } from './http.js';
 import { httpDate } from './httpContract.js';
 import { describeSourceAttachment, } from './normalize.js';
+import { ratedTaskCreatedAt, ratedScope } from './ratedSchema.js';
 /** Conversations with this many different agents are shown before and after the reviewed one. */
 export const CONTEXT_CONVERSATIONS = 2;
 const MAX_ARCHIVE_STEPS = 8;
@@ -153,20 +154,25 @@ function customerContact(db, interactionId) {
         : null;
     return fetched ?? null;
 }
+function emptyTaskContext(timestamp) {
+    return {
+        version: CHAT_CONTEXT_VERSION,
+        fetched_at: timestamp,
+        contact_available: false,
+        before: [],
+        after: [],
+    };
+}
 /** Up to two agent conversations before (Calls archive) and after (synced catalog) the chat. */
 export async function loadChatTaskContext(db, source, interactionId, nowMs, signal) {
+    if (ratedScope(db, interactionId))
+        return emptyTaskContext(nowMs);
     const interaction = db
         .prepare('SELECT conversation_id,completed_at_utc FROM source_interactions WHERE id=?')
         .get(interactionId);
     const current = interaction ? conversationNumber(interaction.conversation_id) : null;
     const contact = customerContact(db, interactionId);
-    const result = {
-        version: CHAT_CONTEXT_VERSION,
-        fetched_at: nowMs,
-        contact_available: Boolean(contact),
-        before: [],
-        after: [],
-    };
+    const result = { ...emptyTaskContext(nowMs), contact_available: Boolean(contact) };
     if (!interaction || current === null || !contact || !source.conversationArchive)
         return result;
     let cursor = current;
@@ -184,7 +190,7 @@ export async function loadChatTaskContext(db, source, interactionId, nowMs, sign
     if (source.conversationMessages) {
         const later = db
             .prepare(`SELECT conversation_id FROM source_interactions
-         WHERE customer_contact=? AND completed_at_utc>? AND id<>?
+         WHERE customer_contact=? AND completed_at_utc>? AND id<>? AND conversation_id LIKE 'http:%'
          ORDER BY completed_at_utc ASC,id ASC LIMIT ?`)
             .pluck()
             .all(contact, interaction.completed_at_utc, interactionId, CONTEXT_CONVERSATIONS * 2);
@@ -209,6 +215,10 @@ export function createChatTaskContextSchema(db) {
   )`);
 }
 export function cachedChatTaskContext(db, taskId) {
+    // A current or stale cache must never expand the evidence of a single-request review.
+    const ratedAt = ratedTaskCreatedAt(db, taskId);
+    if (ratedAt !== undefined)
+        return emptyTaskContext(ratedAt);
     const raw = db
         .prepare('SELECT payload_json FROM chat_qa_task_context WHERE task_id=?')
         .pluck()

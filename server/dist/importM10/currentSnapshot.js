@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { normalizeM10V2NameKey as nameKey } from './parseV2.js';
+import { normalizeRosterName } from '../qaAutomation/types.js';
 import { M10_CRITERIA_KEYS, } from './types.js';
 const cellSchema = z.object({
     value: z.union([z.string(), z.number().finite(), z.boolean()]).optional(),
@@ -166,7 +166,8 @@ export function parseCurrentSnapshot(input) {
     const remember = (raw) => {
         if (!/^[\p{L}][\p{L}'’.-]*(?:\s+[\p{L}][\p{L}'’.-]*)+$/u.test(raw))
             throw new Error('invalid operator name');
-        const key = nameKey(raw);
+        // Keep spelling variants visible until the database can verify whether they share a profile.
+        const key = normalizeRosterName(raw);
         if (!agents.has(key))
             agents.set(key, raw);
         return agents.get(key);

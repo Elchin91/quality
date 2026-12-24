@@ -1,3 +1,4 @@
+import { reviewerCsatSql } from '../qaAutomation/reviewerCsat.js';
 import { captureRuntimeInput, requireDatabase, requireIdentifier } from './runtimeInput.js';
 import { CallQaServiceError } from './service.js';
 const TASK_STATUSES = new Set([
@@ -92,6 +93,7 @@ export function storedEndedBy(value) {
 function taskView(row) {
     return {
         taskId: row.task_id,
+        ...(row.csat_rating != null && { csatRating: row.csat_rating }),
         status: row.task_status,
         version: row.task_version,
         scorecardKind: row.scorecard_kind === 'telesales' ? 'telesales' : 'm10',
@@ -170,7 +172,7 @@ export function listReviewerCallQaTasks(db, query) {
         .prepare(`SELECT COUNT(*) AS count ${VIEW_JOINS} ${ownership}`)
         .get(...parameters);
     const rows = database
-        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS} ${VIEW_JOINS} ${ownership}
+        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS},${reviewerCsatSql(database, 'call')} ${VIEW_JOINS} ${ownership}
        ORDER BY tasks.assigned_at_utc DESC,tasks.id ASC LIMIT ? OFFSET ?`)
         .all(...parameters, pageSize, (page - 1) * pageSize);
     return {
@@ -187,7 +189,7 @@ export function getReviewerCallQaTask(db, input) {
     const taskId = requireIdentifier(values.taskId, invalidInput);
     const reviewerUserId = requireIdentifier(values.reviewerUserId, invalidInput);
     const row = database
-        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS} ${VIEW_JOINS}
+        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS},${reviewerCsatSql(database, 'call')} ${VIEW_JOINS}
        WHERE tasks.id = ? AND tasks.reviewer_user_id = ? AND reviewers.id = ?
          AND reviewers.role = 'reviewer' AND reviewers.active = 1
          AND reviewers.must_change_password = 0`)

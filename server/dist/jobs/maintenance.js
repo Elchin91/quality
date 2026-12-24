@@ -1,4 +1,5 @@
 import { reconcileDailyDeliveries } from '../qaAutomation/dailyRepository.js';
+import { refreshConfiguredCsat } from '../qaAutomation/csatFeed.js';
 import { ensureDeliveryRoster } from '../qaAutomation/rosterReadiness.js';
 import { previousBakuDay } from '../qaAutomation/reviewWindow.js';
 import { purgeExpiredAppEvents } from '../realtime/appEvents.js';
@@ -153,7 +154,10 @@ export function scheduleDurableChatQaJobs(input) {
         cycleTimer = setTimer(() => {
             cycleTimer = null;
             try {
-                reconcileDailyDeliveries(input.db, clock().getTime());
+                const now = clock().getTime();
+                reconcileDailyDeliveries(input.db, now);
+                // Refresh the feed independently of task issuance, including the December preview.
+                refreshConfiguredCsat(input.db, now);
             }
             catch {
                 /* The persisted queue is reconciled next minute. */

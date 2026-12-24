@@ -178,6 +178,8 @@ export function createCallQaSchema(db) {
 
     CREATE INDEX IF NOT EXISTS idx_call_source_records_baku_date
       ON call_source_records(baku_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_call_source_csat_request
+      ON call_source_records(lower(source_ref));
     CREATE INDEX IF NOT EXISTS idx_call_source_records_agent
       ON call_source_records(agent_id, baku_date DESC);
     CREATE INDEX IF NOT EXISTS idx_call_qa_tasks_reviewer_status

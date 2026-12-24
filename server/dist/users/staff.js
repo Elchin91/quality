@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { tableOrderBy } from '../qaTableOrdering.js';
 import { createStaffAuditSchema } from './staffAudit.js';
+import { hasProfileLinksTable } from './profileLinks.js';
 import { configuredDefaultCapacity, reviewerReadinessMap, } from '../reviewerAssignment/repository.js';
 export const staffQuerySchema = z
     .object({
@@ -29,10 +30,19 @@ const projection = `WITH staff AS (
 export function listStaff(db, input) {
     const conditions = [];
     const args = [];
+    const linked = hasProfileLinksTable(db);
+    if (linked)
+        conditions.push('NOT EXISTS (SELECT 1 FROM agent_profile_links p WHERE p.alias_agent_id=staff.agent_id)');
     if (input.search) {
-        conditions.push("(name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')");
+        const aliasSearch = linked
+            ? ` OR EXISTS (SELECT 1 FROM agent_profile_links p JOIN agents old ON old.id=p.alias_agent_id
+      WHERE p.canonical_agent_id=staff.agent_id AND old.name LIKE ? ESCAPE '\\')`
+            : '';
+        conditions.push(`(name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\'${aliasSearch})`);
         const pattern = `%${input.search.replace(/[\\%_]/g, '\\$&')}%`;
         args.push(pattern, pattern);
+        if (linked)
+            args.push(pattern);
     }
     if (input.role) {
         conditions.push('role=?');
@@ -65,6 +75,15 @@ export function listStaff(db, input) {
     const leads = db
         .prepare("SELECT id,name FROM users WHERE role='team_lead' AND active=1 ORDER BY name COLLATE NOCASE,id")
         .all();
+    const aliases = new Map();
+    if (linked && rows.length) {
+        const matches = db
+            .prepare(`SELECT p.canonical_agent_id id,old.name FROM agent_profile_links p JOIN agents old ON old.id=p.alias_agent_id
+      WHERE p.canonical_agent_id IN (SELECT value FROM json_each(?)) ORDER BY old.name`)
+            .all(JSON.stringify(rows.map((r) => r.agent_id)));
+        for (const match of matches)
+            aliases.set(match.id, [...(aliases.get(match.id) ?? []), match.name]);
+    }
     const reviewers = db
         .prepare("SELECT 1 FROM sqlite_master WHERE name='reviewer_assignment_profiles'")
         .get()
@@ -73,6 +92,7 @@ export function listStaff(db, input) {
     return {
         items: rows.map((row) => ({
             ...row,
+            aliases: aliases.get(String(row.agent_id)) ?? [],
             active: row.active === null ? null : Boolean(row.active),
             must_change_password: Boolean(row.must_change_password),
             reviewer_available: reviewers.get(String(row.user_id))?.available ?? null,

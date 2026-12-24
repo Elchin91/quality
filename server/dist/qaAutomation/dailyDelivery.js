@@ -39,16 +39,22 @@ export async function runDailyDelivery(input) {
         input.signal.throwIfAborted();
         if (!getAutomationEnabled(db))
             return;
+        const now = clock().getTime();
+        if ('errorCode' in progress) {
+            retryDelivery(db, reviewDate, channel, progress.errorCode, now);
+            return;
+        }
+        const next = progress.busy ? now + 60_000 : now;
         updateDelivery(db, reviewDate, channel, progress.done
             ? {
                 status: 'delivered',
-                completed_at: clock().getTime(),
+                completed_at: now,
                 next_retry_at: null,
                 error_code: null,
             }
-            : { status: 'assigning', next_retry_at: clock().getTime() }, clock().getTime());
+            : { status: 'assigning', next_retry_at: next }, now);
         if (!progress.done)
-            queueDeliveryContinuation(db, reviewDate, channel, clock().getTime());
+            queueDeliveryContinuation(db, reviewDate, channel, now, next);
     }
     catch (error) {
         if (input.signal.aborted)

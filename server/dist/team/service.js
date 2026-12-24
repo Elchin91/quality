@@ -4,17 +4,22 @@ import { decodeAgentEvaluation } from '../evaluationSerialization.js';
 import { historicalTeamAssignments } from './history.js';
 import { teamCallMaterial } from './materials.js';
 import { createEvaluationContactResolver } from '../contactContext/evaluationContact.js';
-export function teamWhere(userId, filters) {
+import { canonicalAgentId, canonicalAgentSql } from '../users/profileLinks.js';
+export function teamWhere(userId, filters, db) {
+    const owner = db ? canonicalAgentSql(db, 'e.agent_id') : 'e.agent_id';
     const conditions = [
         `EXISTS (SELECT 1 FROM agent_team_memberships m
       JOIN users u ON u.id=m.team_lead_user_id
-      WHERE m.agent_id=e.agent_id AND m.team_lead_user_id=?
+      WHERE m.agent_id=${owner} AND m.team_lead_user_id=?
         AND u.role='team_lead' AND u.active=1 AND u.must_change_password=0)`,
         "e.status='completed'",
     ];
     const args = [userId];
     for (const [value, expression] of [
-        [filters.agent_id, 'e.agent_id = ?'],
+        [
+            filters.agent_id && db ? canonicalAgentId(db, filters.agent_id) : filters.agent_id,
+            `${owner} = ?`,
+        ],
         [filters.type, 'e.type = ?'],
         [filters.from, `${businessDateSql()} >= ?`],
         [filters.to, `${businessDateSql()} <= ?`],
@@ -32,21 +37,21 @@ export function teamAgents(db, userId) {
     JOIN agent_team_memberships m ON m.agent_id=a.id
     JOIN users u ON u.id=m.team_lead_user_id
     WHERE m.team_lead_user_id=? AND u.role='team_lead' AND u.active=1
-      AND u.must_change_password=0 ORDER BY a.name COLLATE NOCASE`)
+      AND u.must_change_password=0 AND ${canonicalAgentSql(db, 'a.id')}=a.id ORDER BY a.name COLLATE NOCASE`)
         .all(userId);
 }
 function teamRows(db, userId, filters) {
-    const where = teamWhere(userId, filters);
+    const where = teamWhere(userId, filters, db);
     const projection = effectiveEvaluationProjection();
     return db
-        .prepare(`SELECT ${projection.select}, ${businessDateSql()} AS business_date
+        .prepare(`SELECT ${projection.select}, ${canonicalAgentSql(db, 'e.agent_id')} AS agent_id, ${businessDateSql()} AS business_date
     FROM evaluations e ${projection.joins} WHERE ${where.sql}
     ORDER BY business_date DESC,e.created_at DESC,e.id DESC`)
         .all(...where.args);
 }
 export function teamDashboard(db, userId, filters) {
     const members = teamAgents(db, userId);
-    const unknownWhere = teamWhere(userId, { ...filters, from: undefined, to: undefined });
+    const unknownWhere = teamWhere(userId, { ...filters, from: undefined, to: undefined }, db);
     const unknownCount = Number(db
         .prepare(`SELECT COUNT(*) FROM evaluations e WHERE ${unknownWhere.sql}
     AND ${businessDateSql()} IS NULL`)
@@ -54,9 +59,8 @@ export function teamDashboard(db, userId, filters) {
         .get(...unknownWhere.args));
     // Keep the group comparison intact when drilling into one operator's totals/history.
     const memberRows = teamRows(db, userId, { ...filters, agent_id: undefined });
-    const rows = filters.agent_id
-        ? memberRows.filter((row) => row.agent_id === filters.agent_id)
-        : memberRows;
+    const agentId = filters.agent_id ? canonicalAgentId(db, filters.agent_id) : null;
+    const rows = agentId ? memberRows.filter((row) => row.agent_id === agentId) : memberRows;
     const aggregate = (items) => ({
         count: items.length,
         average_score: items.length
@@ -107,13 +111,13 @@ export function teamDashboard(db, userId, filters) {
     };
 }
 export function teamEvaluations(db, userId, filters, limit, offset) {
-    const where = teamWhere(userId, filters);
+    const where = teamWhere(userId, filters, db);
     const projection = effectiveEvaluationProjection();
     const total = db.prepare(`SELECT COUNT(*) n FROM evaluations e WHERE ${where.sql}`).get(...where.args).n;
     const order = evaluationListOrdering(db, filters);
     const rows = db
-        .prepare(`${order.prefix} SELECT ${projection.select}, a.name AS agent_name, ${businessDateSql()} AS business_date
-    FROM evaluations e JOIN agents a ON a.id=e.agent_id ${projection.joins} ${order.join}
+        .prepare(`${order.prefix} SELECT ${projection.select}, a.id AS canonical_owner, a.name AS agent_name, ${businessDateSql()} AS business_date
+    FROM evaluations e JOIN agents a ON a.id=${canonicalAgentSql(db, 'e.agent_id')} ${projection.joins} ${order.join}
     WHERE ${where.sql} ORDER BY ${order.by} LIMIT ? OFFSET ?`)
         .all(...order.args, ...where.args, limit, offset);
     const resolveContact = createEvaluationContactResolver(db);
@@ -124,7 +128,7 @@ export function teamEvaluations(db, userId, filters, limit, offset) {
         items: rows.map((row) => ({
             id: row.id,
             contact: resolveContact(row),
-            agent_id: row.agent_id,
+            agent_id: row.canonical_owner,
             agent_name: row.agent_name,
             score: row.score,
             type: row.type,
@@ -134,11 +138,11 @@ export function teamEvaluations(db, userId, filters, limit, offset) {
     };
 }
 export function teamEvaluation(db, userId, id) {
-    const where = teamWhere(userId, {});
+    const where = teamWhere(userId, {}, db);
     const projection = effectiveEvaluationProjection();
     const row = db
-        .prepare(`SELECT ${projection.select},a.name AS agent_name,${businessDateSql()} AS business_date
-    FROM evaluations e JOIN agents a ON a.id=e.agent_id ${projection.joins}
+        .prepare(`SELECT ${projection.select},a.id AS canonical_owner,a.name AS agent_name,${businessDateSql()} AS business_date
+    FROM evaluations e JOIN agents a ON a.id=${canonicalAgentSql(db, 'e.agent_id')} ${projection.joins}
     WHERE e.id=? AND ${where.sql}`)
         .get(id, ...where.args);
     if (!row)
@@ -147,7 +151,7 @@ export function teamEvaluation(db, userId, id) {
     return {
         id: row.id,
         contact: createEvaluationContactResolver(db)(row),
-        agent_id: row.agent_id,
+        agent_id: row.canonical_owner,
         agent_name: row.agent_name,
         score: decoded.score,
         original_score: decoded.original_score,
@@ -171,7 +175,7 @@ export function teamMemberships(db) {
     const agents = db
         .prepare(`SELECT a.id,a.name,m.team_lead_user_id,u.name AS team_lead_name
     FROM agents a LEFT JOIN agent_team_memberships m ON m.agent_id=a.id
-    LEFT JOIN users u ON u.id=m.team_lead_user_id ORDER BY a.name`)
+    LEFT JOIN users u ON u.id=m.team_lead_user_id WHERE ${canonicalAgentSql(db, 'a.id')}=a.id ORDER BY a.name`)
         .all();
     return {
         leads,
@@ -191,6 +195,8 @@ export function setTeamMembership(db, actorId, agentId, leadId) {
         const actor = db
             .prepare("SELECT 1 FROM users WHERE id=? AND role='admin' AND active=1 AND must_change_password=0")
             .get(actorId);
+        if (canonicalAgentId(db, agentId) !== agentId)
+            return false;
         const agent = db.prepare('SELECT 1 FROM agents WHERE id=?').get(agentId);
         const lead = leadId === null ||
             db.prepare("SELECT 1 FROM users WHERE id=? AND role='team_lead' AND active=1").get(leadId);

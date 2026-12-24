@@ -1,5 +1,6 @@
 import { normalizeM10V2NameKey as nameKey } from './parseV2.js';
 import { fingerprint } from './currentSnapshot.js';
+import { assignableAgents } from '../users/profileLinks.js';
 const fact = (c) => ({
     sheetId: c.sourceSheetId,
     agent: nameKey(c.agentName),
@@ -26,6 +27,15 @@ const unchanged = (stored, comment) => stored.body === comment.body &&
 /** Source facts identify feedback; sheet row numbers are retained only as observations. */
 export function applyCurrentFeedback(db, parsed, plan, runId) {
     const prefix = `m10:${parsed.source.spreadsheetId}:`;
+    const agents = new Map();
+    for (const { id, name } of assignableAgents(db)) {
+        const key = nameKey(name);
+        agents.set(key, agents.has(key) && agents.get(key) !== id ? null : id);
+    }
+    const sameAgent = (left, right) => {
+        const a = nameKey(left), b = nameKey(right);
+        return !!agents.get(a) && agents.get(a) === agents.get(b);
+    };
     const ledger = db.prepare('SELECT * FROM m10_feedback_ledger').all().filter((row) => String(row.source_ref).startsWith(prefix));
     const comments = db
         .prepare('SELECT * FROM evaluation_comments WHERE source_ref IS NOT NULL')
@@ -36,7 +46,7 @@ export function applyCurrentFeedback(db, parsed, plan, runId) {
         const currentFact = fact(comment), hash = fingerprint(currentFact);
         const stableRef = `${prefix}${comment.sourceSheetId}:feedback:${hash}`;
         const matches = comment.phone
-            ? plan.entries.filter((e) => nameKey(e.evaluation.agentName) === nameKey(comment.agentName) &&
+            ? plan.entries.filter((e) => sameAgent(e.evaluation.agentName, comment.agentName) &&
                 e.evaluation.phone === comment.phone)
             : [];
         const exactIds = new Set(ledger

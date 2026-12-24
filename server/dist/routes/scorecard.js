@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { nanoid } from 'nanoid';
 import { db } from '../db.js';
+import { canonicalAgentId, canonicalAgentSql, expandAgentIds } from '../users/profileLinks.js';
 import { generateJsonWithMetadata } from '../ollama.js';
 import { logger } from '../logger.js';
 import { evaluateConversation } from '../aiEvaluation/evaluator.js';
@@ -70,6 +71,8 @@ scorecardRouter.post('/scorecard/evaluate', asyncHandler(async (req, res) => {
         return res.status(400).json({ error: parsed.error.message });
     }
     const body = parsed.data;
+    if (body.agent_id)
+        body.agent_id = canonicalAgentId(db, body.agent_id);
     if (body.text && body.transcription_id) {
         return res.status(400).json({ error: 'provide text or transcription provenance, not both' });
     }
@@ -199,7 +202,7 @@ scorecardRouter.get('/evaluations', (req, res) => {
     const filters = buildEffectiveEvaluationWhere({
         from,
         to,
-        agentIds: agent_id,
+        agentIds: agent_id && expandAgentIds(db, agent_id),
         teamLeaders: team_leader,
         reviewers: reviewer,
         reviewerIdentity: identity,
@@ -221,11 +224,12 @@ scorecardRouter.get('/evaluations', (req, res) => {
     const total = db
         .prepare(`SELECT COUNT(*) AS n FROM evaluations e ${projection.joins} ${where}`)
         .get(...args).n;
+    const operatorId = canonicalAgentSql(db, 'e.agent_id');
     const rows = db
-        .prepare(`SELECT ${projection.select}, ${businessDateSql()} AS business_date, a.name as agent_name, ${identity.labelSql('e')} AS evaluator_name
+        .prepare(`SELECT ${projection.select}, ${operatorId} AS agent_id, ${businessDateSql()} AS business_date, a.name as agent_name, ${identity.labelSql('e')} AS evaluator_name
          FROM evaluations e
          ${projection.joins}
-         LEFT JOIN agents a ON a.id = e.agent_id
+         LEFT JOIN agents a ON a.id = ${operatorId}
          ${where}
          ORDER BY e.created_at DESC, e.id DESC
          LIMIT ${lim} OFFSET ${off}`)
@@ -234,10 +238,11 @@ scorecardRouter.get('/evaluations', (req, res) => {
 });
 scorecardRouter.get('/evaluations/:id', (req, res) => {
     const identity = reviewerIdentity(db);
+    const operatorId = canonicalAgentSql(db, 'e.agent_id');
     const row = db
-        .prepare(`SELECT e.*, a.name as agent_name, ${identity.labelSql('e')} AS evaluator_name
+        .prepare(`SELECT e.*, ${operatorId} AS agent_id, a.name as agent_name, ${identity.labelSql('e')} AS evaluator_name
          FROM evaluations e
-         LEFT JOIN agents a ON a.id = e.agent_id
+         LEFT JOIN agents a ON a.id = ${operatorId}
          WHERE e.id = ?`)
         .get(req.params.id);
     if (!row)

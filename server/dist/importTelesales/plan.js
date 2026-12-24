@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { parseCsv } from '../qaAutomation/csv.js';
 import { normalizeRosterName } from '../qaAutomation/types.js';
+import { assignableAgents, possibleNameKey, profileLinkMap } from '../users/profileLinks.js';
 import { calculateTelesalesScore, TELESALES_CRITERION_KEYS, } from '../prompts/telesalesScorecard.js';
 export const TELESALES_SPREADSHEET_ID = '1Xw7KsdOHrcPMXTiAlUT8MxmwuxYDmHqqLCHURscGT8o';
 export const TELESALES_SHEET_ID = 1834129926;
@@ -9,6 +10,8 @@ const SCORE_RULE = 'telesales_sum_x100_div_24';
 const PERIOD = /^(\d{1,2})-(\d{1,2})\.(\d{2})$/u;
 const sha = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const norm = (value) => (value ?? '').trim().replace(/\s+/gu, ' ');
+const sourceAnchor = (period, phone, name) => [period, phone, normalizeRosterName(name)].join('|');
+const sourceRefFor = (year, anchor, occurrence) => `m10:${TELESALES_SPREADSHEET_ID}:${TELESALES_SHEET_ID}:anchor:${sha([year, anchor, occurrence]).slice(0, 24)}`;
 /** Reads the "Əsas" tab exported as CSV: №, period, phone, employee, six scores (0–4). */
 export function parseTelesalesCsv(csv, year = 2026) {
     const table = parseCsv(csv.replace(/^\uFEFF/u, ''));
@@ -46,11 +49,12 @@ export function parseTelesalesCsv(csv, year = 2026) {
         }
         const criteria = Object.fromEntries(TELESALES_CRITERION_KEYS.map((key, index) => [key, scores[index]]));
         const reportingMonth = `${year}-${String(month).padStart(2, '0')}`;
-        const anchor = [period, phone, normalizeRosterName(agentName)].join('|');
+        const anchor = sourceAnchor(period, phone, agentName);
         const occurrence = (occurrences.get(anchor) ?? 0) + 1;
         occurrences.set(anchor, occurrence);
         rows.push({
-            sourceRef: `m10:${TELESALES_SPREADSHEET_ID}:${TELESALES_SHEET_ID}:anchor:${sha([year, anchor, occurrence]).slice(0, 24)}`,
+            sourceRef: sourceRefFor(year, anchor, occurrence),
+            occurrence,
             sourceRow,
             period,
             reportingMonth,
@@ -70,9 +74,13 @@ export const missingAgentIdFor = (name) => `telesales-agent-${sha(normalizeRoste
 /** Matches employees by exact normalized name and classifies rows against earlier imports. */
 export function planTelesalesImport(db, parsed, createMissing = false) {
     const byName = new Map();
-    for (const agent of db.prepare('SELECT id,name FROM agents').all()) {
+    const verifiedNames = new Map();
+    const profiles = assignableAgents(db);
+    const links = profileLinkMap(db);
+    for (const agent of profiles) {
         const key = normalizeRosterName(agent.name);
         byName.set(key, [...(byName.get(key) ?? []), agent.id]);
+        verifiedNames.set(agent.id, [...(verifiedNames.get(agent.id) ?? []), agent.name]);
     }
     const plan = {
         agents: new Map(),
@@ -88,33 +96,73 @@ export function planTelesalesImport(db, parsed, createMissing = false) {
         const ids = byName.get(normalizeRosterName(name)) ?? [];
         if (ids.length === 1)
             plan.agents.set(name, ids[0]);
-        else if (ids.length > 1)
+        else if (ids.length > 1 ||
+            profiles.some((p) => possibleNameKey(p.name) === possibleNameKey(name)) ||
+            [...plan.newAgents].some((other) => possibleNameKey(other) === possibleNameKey(name)))
             plan.ambiguous.push(name);
         else if (createMissing) {
-            plan.agents.set(name, missingAgentIdFor(name));
+            const id = missingAgentIdFor(name);
+            if (verifiedNames.has(id) || links.has(id)) {
+                plan.ambiguous.push(name);
+                continue;
+            }
+            plan.agents.set(name, id);
             plan.newAgents.add(name);
         }
         else
             plan.missing.push(name);
     }
-    const existing = db.prepare(`SELECT e.id,e.agent_id,e.criteria_json,
-       EXISTS(SELECT 1 FROM appeals a WHERE a.evaluation_id=e.id) appealed,
-       EXISTS(SELECT 1 FROM evaluation_revisions r WHERE r.evaluation_id=e.id) revised
-     FROM evaluations e WHERE e.source_ref=?`);
+    // The historical source key includes the spelling used in that CSV. Keep
+    // repeated contacts distinct, and never choose between two names for the same occurrence.
+    const occurrences = new Map();
     for (const row of parsed.rows) {
         const agentId = plan.agents.get(row.agentName);
         if (!agentId)
             continue;
-        const found = existing.get(row.sourceRef);
-        if (!found)
-            plan.insert.push(row);
-        else if (found.criteria_json === JSON.stringify(row.criteria) && found.agent_id === agentId)
-            plan.unchanged.push({ row, evaluationId: found.id });
-        else if (found.appealed || found.revised)
-            plan.protectedRows.push({ row, evaluationId: found.id });
-        else
-            plan.update.push({ row, evaluationId: found.id });
+        const key = JSON.stringify([
+            agentId,
+            row.reportingMonth,
+            row.period,
+            row.phone,
+            row.occurrence,
+        ]);
+        occurrences.set(key, [...(occurrences.get(key) ?? []), row]);
     }
+    const ambiguous = new Set(plan.ambiguous);
+    const existing = db.prepare(`SELECT e.id,e.agent_id,e.criteria_json,e.source_ref,
+       EXISTS(SELECT 1 FROM appeals a WHERE a.evaluation_id=e.id) appealed,
+       EXISTS(SELECT 1 FROM evaluation_revisions r WHERE r.evaluation_id=e.id) revised
+     FROM evaluations e WHERE e.source_ref IN (SELECT value FROM json_each(?))`);
+    for (const rows of occurrences.values()) {
+        if (rows.length !== 1) {
+            for (const row of rows)
+                ambiguous.add(row.agentName);
+            continue;
+        }
+        const [row] = rows;
+        const agentId = plan.agents.get(row.agentName);
+        const names = verifiedNames.get(agentId) ?? [row.agentName];
+        const year = Number(row.reportingMonth.split('-')[0]);
+        const refs = names.map((name) => sourceRefFor(year, sourceAnchor(row.period, row.phone, name), row.occurrence));
+        const matches = existing.all(JSON.stringify(refs));
+        const [found] = matches;
+        if (!found) {
+            plan.insert.push(row);
+            continue;
+        }
+        if (matches.length !== 1 || (links.get(found.agent_id) ?? found.agent_id) !== agentId) {
+            ambiguous.add(row.agentName);
+            continue;
+        }
+        const match = { row: { ...row, sourceRef: found.source_ref }, evaluationId: found.id };
+        if (found.criteria_json === JSON.stringify(row.criteria))
+            plan.unchanged.push(match);
+        else if (found.appealed || found.revised)
+            plan.protectedRows.push(match);
+        else
+            plan.update.push(match);
+    }
+    plan.ambiguous = [...ambiguous];
     return plan;
 }
 const metadata = (row) => JSON.stringify({
@@ -131,6 +179,8 @@ const metadata = (row) => JSON.stringify({
 });
 /** One transaction: evaluations, receipts and a completed run the history page recognises. */
 export function applyTelesalesImport(db, parsed, plan, nowMs) {
+    if (plan.ambiguous.length)
+        throw new Error('ambiguous telesales employees or evaluations');
     const runId = `telesales-${parsed.digest.slice(0, 24)}`;
     const summary = {
         inserted: plan.insert.length,
@@ -142,7 +192,7 @@ export function applyTelesalesImport(db, parsed, plan, nowMs) {
         .transaction(() => {
         if (db.prepare('SELECT 1 FROM m10_import_runs WHERE snapshot_digest=?').get(parsed.digest))
             return { runId, alreadyApplied: true };
-        const addAgent = db.prepare('INSERT OR IGNORE INTO agents (id,name,email,created_at) VALUES (?,?,NULL,?)');
+        const addAgent = db.prepare('INSERT INTO agents (id,name,email,created_at) VALUES (?,?,NULL,?)');
         for (const name of plan.newAgents)
             addAgent.run(plan.agents.get(name), name, nowMs);
         const iso = new Date(nowMs).toISOString();
@@ -166,7 +216,7 @@ export function applyTelesalesImport(db, parsed, plan, nowMs) {
             const previous = db
                 .prepare('SELECT agent_id,score,criteria_json FROM evaluations WHERE id=?')
                 .get(evaluationId);
-            db.prepare('UPDATE evaluations SET agent_id=?,score=?,criteria_json=?,source_metadata_json=? WHERE id=?').run(plan.agents.get(row.agentName), row.score, JSON.stringify(row.criteria), metadata(row), evaluationId);
+            db.prepare('UPDATE evaluations SET score=?,criteria_json=?,source_metadata_json=? WHERE id=?').run(row.score, JSON.stringify(row.criteria), metadata(row), evaluationId);
             receipt(row, 'updated', evaluationId, previous);
         }
         for (const { row, evaluationId } of plan.unchanged)

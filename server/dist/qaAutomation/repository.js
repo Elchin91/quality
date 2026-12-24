@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { assignableAgents, canonicalAgentId, canonicalAgentSql, profileLinkMap, } from '../users/profileLinks.js';
 import { parseRosterCsv } from './rosterParser.js';
 import { MAX_SNAPSHOT_AGE_MS, MAX_UPLOADED_SNAPSHOT_AGE_MS, normalizeRosterName, shiftStartMs, } from './types.js';
 function auditSystemLink(db, input) {
@@ -10,7 +11,7 @@ function auditSystemLink(db, input) {
 function removeConflictingSystemLinks(db, input) {
     const links = db
         .prepare(`SELECT month,person_key,agent_id FROM qa_roster_system_links
-       WHERE person_key=? OR agent_id=?`)
+       WHERE person_key=? OR ${canonicalAgentSql(db, 'agent_id')}=?`)
         .all(input.personKey, input.agentId ?? '');
     for (const link of links) {
         db.prepare('DELETE FROM qa_roster_system_links WHERE month=? AND person_key=?').run(link.month, link.person_key);
@@ -33,11 +34,12 @@ export function autoLinkRosterPeople(db, month, nowMs) {
         const snapshot = readRosterSnapshot(db, month);
         if (!snapshot)
             throw new Error('roster snapshot unavailable');
-        const agents = db.prepare('SELECT id,name FROM agents').all();
+        const agents = assignableAgents(db);
+        const aliases = profileLinkMap(db);
         const manual = db.prepare('SELECT person_key,agent_id FROM qa_roster_links').all();
         const blocked = new Set(db.prepare('SELECT person_key FROM qa_roster_manual_blocks').all().map((row) => row.person_key));
         const manualPersons = new Set(manual.map((link) => link.person_key));
-        const manualAgents = new Set(manual.map((link) => link.agent_id));
+        const manualAgents = new Set(manual.map((link) => aliases.get(link.agent_id) ?? link.agent_id));
         const peopleByName = new Map();
         for (const person of snapshot.people) {
             const name = normalizeRosterName(person.name);
@@ -50,6 +52,7 @@ export function autoLinkRosterPeople(db, month, nowMs) {
                 agentsByName.set(name, [...(agentsByName.get(name) ?? []), agent.id]);
         }
         const desired = new Map();
+        const matchedCounts = new Map();
         let ambiguous = 0;
         for (const [name, people] of peopleByName) {
             const matchingAgents = agentsByName.get(name) ?? [];
@@ -65,6 +68,13 @@ export function autoLinkRosterPeople(db, month, nowMs) {
                 blocked.has(person.key))
                 continue;
             desired.set(person.key, agentId);
+            matchedCounts.set(agentId, (matchedCounts.get(agentId) ?? 0) + 1);
+        }
+        for (const [key, agentId] of desired) {
+            if (matchedCounts.get(agentId) > 1) {
+                desired.delete(key);
+                ambiguous += 1;
+            }
         }
         const existing = db
             .prepare('SELECT person_key,agent_id FROM qa_roster_system_links WHERE month=?')
@@ -118,6 +128,11 @@ const storedPersonSchema = z
     name: z.string().min(1).max(200),
     channel: z.enum(['chat', 'call', 'mixed']),
     shifts: z.array(storedShiftSchema).max(31),
+    leaveDates: z
+        .array(z.string().date())
+        .max(31)
+        .transform((dates) => [...new Set(dates)].sort())
+        .optional(),
     invalidShiftDates: z
         .array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/))
         .max(31)
@@ -184,6 +199,9 @@ export function readRosterSnapshot(db, month) {
         if (person.invalidShiftDates.some((date) => !date.startsWith(row.month))) {
             throw new Error('invalid persisted roster issue date');
         }
+        if (person.leaveDates?.some((date) => !date.startsWith(row.month + '-'))) {
+            throw new Error('invalid persisted roster leave date');
+        }
     }
     return {
         month: row.month,
@@ -223,16 +241,21 @@ export function confirmRosterLink(db, input) {
     const admin = db
         .prepare("SELECT 1 FROM users WHERE id=? AND role='admin' AND active=1")
         .get(input.adminUserId);
-    const agent = db.prepare('SELECT 1 FROM agents WHERE id=?').get(input.agentId);
+    const agentId = canonicalAgentId(db, input.agentId);
+    const agent = db.prepare('SELECT 1 FROM agents WHERE id=?').get(agentId);
     if (!admin || !agent)
         throw new Error('invalid roster confirmation');
     db.transaction(() => {
+        if (db
+            .prepare(`SELECT 1 FROM qa_roster_links WHERE person_key<>? AND ${canonicalAgentSql(db, 'agent_id')}=?`)
+            .get(input.personKey, agentId))
+            throw new Error('roster mapping conflict');
         const previous = db
             .prepare('SELECT agent_id FROM qa_roster_links WHERE person_key=?')
             .get(input.personKey);
         removeConflictingSystemLinks(db, {
             personKey: input.personKey,
-            agentId: input.agentId,
+            agentId,
             nowMs: input.nowMs,
         });
         db.prepare('DELETE FROM qa_roster_manual_blocks WHERE person_key=?').run(input.personKey);
@@ -241,10 +264,10 @@ export function confirmRosterLink(db, input) {
        ON CONFLICT(person_key) DO UPDATE SET
          agent_id=excluded.agent_id,
          confirmed_by_user_id=excluded.confirmed_by_user_id,
-         confirmed_at_ms=excluded.confirmed_at_ms`).run(input.personKey, input.agentId, input.adminUserId, input.nowMs);
+         confirmed_at_ms=excluded.confirmed_at_ms`).run(input.personKey, agentId, input.adminUserId, input.nowMs);
         db.prepare(`INSERT INTO qa_roster_link_events
        (person_key,previous_agent_id,agent_id,action,actor_user_id,created_at_ms)
-       VALUES (?,?,?,'confirm',?,?)`).run(input.personKey, previous?.agent_id ?? null, input.agentId, input.adminUserId, input.nowMs);
+       VALUES (?,?,?,'confirm',?,?)`).run(input.personKey, previous?.agent_id ?? null, agentId, input.adminUserId, input.nowMs);
     }).immediate();
 }
 export function removeRosterLink(db, input) {

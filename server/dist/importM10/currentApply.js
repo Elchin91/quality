@@ -2,6 +2,7 @@ import { normalizeAlias } from '../appeals/assignment.js';
 import { normalizeM10V2NameKey as nameKey } from './parseV2.js';
 import { createM10ImportSchema } from './schema.js';
 import { applyCurrentFeedback } from './currentFeedback.js';
+import { assignableAgents } from '../users/profileLinks.js';
 import { CURRENT_SCORE_RULE, fingerprint } from './currentSnapshot.js';
 import { appFingerprint, evaluationFact, planCurrentImport, readEvaluation, tableExists, } from './currentMerge.js';
 export function createCurrentImportSchema(db) {
@@ -33,7 +34,7 @@ export function applyCurrentImport(db, parsed) {
             throw new Error(`import has ${plan.conflicts.length} conflicts; no data changed`);
         createCurrentImportSchema(db);
         const now = Date.now();
-        const profiles = db.prepare('SELECT id,name FROM agents').all();
+        const profiles = assignableAgents(db);
         const byName = new Map(profiles.map((row) => [nameKey(row.name), row.id]));
         for (const name of parsed.agents) {
             if (byName.has(nameKey(name)))
@@ -52,7 +53,7 @@ export function applyCurrentImport(db, parsed) {
         for (const entry of plan.entries) {
             const e = entry.evaluation;
             const values = [
-                byName.get(nameKey(e.agentName)),
+                entry.previous?.agent_id ?? byName.get(nameKey(e.agentName)),
                 e.score,
                 JSON.stringify(e.criteria),
                 JSON.stringify(e.criteriaNotes),

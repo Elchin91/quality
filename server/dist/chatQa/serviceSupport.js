@@ -1,4 +1,5 @@
 import { complaintTransactionAuthorized } from '../complaints/taskAuthorization.js';
+import { canonicalAgentId, canonicalAgentSql } from '../users/profileLinks.js';
 import { nanoid } from 'nanoid';
 import { SCORECARD_CRITERIA } from '../prompts/scorecard.js';
 import { qaV2Criteria } from '../prompts/qaV2Scorecard.js';
@@ -138,7 +139,7 @@ export function addBakuCalendarDays(date, days) {
     const shifted = Date.UTC(baku.getUTCFullYear(), baku.getUTCMonth(), baku.getUTCDate() + days, baku.getUTCHours(), baku.getUTCMinutes(), baku.getUTCSeconds(), baku.getUTCMilliseconds());
     return new Date(shifted - 4 * 60 * 60 * 1_000);
 }
-export function validateConversation(interaction, normalized) {
+export function matchesCatalogIdentity(interaction, normalized) {
     const channels = normalized.channels.map((channel) => channel.toLowerCase());
     const catalogChannels = jsonArray(interaction.channels_json)
         .map((channel) => channel.toLowerCase())
@@ -151,21 +152,24 @@ export function validateConversation(interaction, normalized) {
     const completedAt = normalized.completedAt?.getTime() ?? Number.NaN;
     const bakuCompletedAt = new Date(completedAt + 4 * 60 * 60 * 1_000);
     const bakuDate = Number.isFinite(completedAt) ? bakuCompletedAt.toISOString().slice(0, 10) : null;
-    if (normalized.conversationId !== interaction.conversation_id ||
-        interaction.completed_at_utc !== completedAt ||
-        interaction.baku_date !== bakuDate ||
+    return (normalized.conversationId === interaction.conversation_id &&
+        interaction.completed_at_utc === completedAt &&
+        interaction.baku_date === bakuDate &&
+        JSON.stringify(catalogChannels) === JSON.stringify(sourceChannels) &&
+        JSON.stringify(catalogQueues) === JSON.stringify(sourceQueues) &&
+        JSON.stringify(catalogAgents) === JSON.stringify(sourceAgents) &&
+        normalized.latestRequestStatus?.toUpperCase() === 'COMPLETED' &&
+        normalized.completedAt !== null &&
+        !normalized.hasActiveRequest &&
+        normalized.sourceComplete &&
+        /^[a-f0-9]{64}$/u.test(normalized.contentHash) &&
+        channels.length > 0 &&
+        channels.every((channel) => APPROVED_CHANNELS.has(channel)));
+}
+export function validateConversation(interaction, normalized) {
+    if (!matchesCatalogIdentity(interaction, normalized) ||
         interaction.client_message_count !== normalized.clientMessageCount ||
-        interaction.agent_message_count !== normalized.agentMessageCount ||
-        JSON.stringify(catalogChannels) !== JSON.stringify(sourceChannels) ||
-        JSON.stringify(catalogQueues) !== JSON.stringify(sourceQueues) ||
-        JSON.stringify(catalogAgents) !== JSON.stringify(sourceAgents) ||
-        normalized.latestRequestStatus?.toUpperCase() !== 'COMPLETED' ||
-        normalized.completedAt === null ||
-        normalized.hasActiveRequest ||
-        !normalized.sourceComplete ||
-        !/^[a-f0-9]{64}$/u.test(normalized.contentHash) ||
-        channels.length === 0 ||
-        !channels.every((channel) => APPROVED_CHANNELS.has(channel)))
+        interaction.agent_message_count !== normalized.agentMessageCount)
         fail('source_unavailable');
 }
 export function invalidateRunningDraft(db, taskId, now) {
@@ -186,7 +190,11 @@ export function resolveEvaluatedAgent(db, normalized, requested) {
     const mappings = eligibleAgentMappings(db, normalized.externalAgentIds);
     if (normalized.externalAgentIds.length > 1 && !requested)
         fail('mapping_required');
-    const selected = requested ?? (mappings.length === 1 ? mappings[0].agent_id : null);
+    const selected = requested
+        ? canonicalAgentId(db, requested)
+        : mappings.length === 1
+            ? mappings[0].agent_id
+            : null;
     if (!selected || !mappings.some((row) => row.agent_id === selected))
         fail('mapping_required');
     return selected;
@@ -197,15 +205,16 @@ export function eligibleAgentMappings(db, externalAgentIds) {
     ];
     if (!ids.length)
         return [];
+    const agentId = canonicalAgentSql(db, 'mappings.agent_id');
     return db
-        .prepare(`SELECT DISTINCT mappings.external_agent_id,mappings.agent_id
+        .prepare(`SELECT DISTINCT mappings.external_agent_id,${agentId} agent_id
        FROM external_agent_mappings mappings
        WHERE mappings.source_system='m10' AND mappings.status='confirmed'
          AND mappings.agent_id IS NOT NULL
          AND mappings.external_agent_id IN (${ids.map(() => '?').join(',')})
          AND EXISTS (
            SELECT 1 FROM users
-           WHERE users.agent_id=mappings.agent_id AND users.role='agent' AND users.active=1
+           WHERE users.agent_id=${agentId} AND users.role='agent' AND users.active=1
          )
        ORDER BY mappings.agent_id,mappings.external_agent_id`)
         .all(...ids);

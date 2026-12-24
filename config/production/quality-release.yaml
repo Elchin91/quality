@@ -1,0 +1,4 @@
+services:
+  api:
+    image: "${QUALITY_SAMPLING_IMAGE:?}"
+    pull_policy: never

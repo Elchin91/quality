@@ -1,4 +1,5 @@
 import { callCatalogColumns, sortQueryShape } from '../qaAdminTableOrders.js';
+import { reviewerCsatFields } from '../qaAutomation/reviewerCsat.js';
 import { aiReviewShape } from '../aiEvaluation/review.js';
 import { pipeline } from 'node:stream/promises';
 import { types as nodeTypes } from 'node:util';
@@ -304,6 +305,7 @@ export function reviewerTaskDto(value) {
     const talk = record(task.talk);
     return {
         task_id: task.taskId ?? task.id,
+        ...reviewerCsatFields(task.csatRating),
         status: task.status,
         version: task.version,
         assigned_at_utc: task.assignedAtUtc,

@@ -110,6 +110,9 @@ export function backfillConfirmedInteractionMappings(db) {
            AND interactions.eligibility_state IN ('pending','excluded')
            AND json_array_length(interactions.external_agent_ids_json)=1
            AND mappings.status='confirmed' AND mappings.agent_id IS NOT NULL
+           AND (interactions.agent_id IS NOT mappings.agent_id OR EXISTS (
+             SELECT 1 FROM json_each(interactions.exclusion_reasons_json) WHERE value='unmapped_agent'
+           ))
            AND EXISTS (
              SELECT 1 FROM users
              WHERE users.agent_id=mappings.agent_id AND users.role='agent' AND users.active=1
@@ -123,8 +126,9 @@ export function backfillConfirmedInteractionMappings(db) {
            eligibility_state=CASE
              WHEN json_array_length((
                SELECT next_reasons FROM resolved WHERE resolved.id=source_interactions.id
-             ))=0 THEN 'eligible'
-             ELSE 'excluded'
+             ))>0 THEN 'excluded'
+             WHEN message_counts_verified_at IS NULL THEN 'pending'
+             ELSE 'eligible'
            END
        WHERE id IN (SELECT id FROM resolved)`)
         .run(SOURCE_SYSTEM).changes;

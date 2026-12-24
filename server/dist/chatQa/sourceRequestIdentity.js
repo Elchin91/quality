@@ -1,6 +1,9 @@
 import { Binary } from 'mongodb';
 import { normalizeConversationId, requestConversationId } from './sourceIdentity.js';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export function isChatRequestId(value) {
+    return typeof value === 'string' && UUID_PATTERN.test(value);
+}
 const MAX_COMPLETION_DRIFT_MS = 15 * 60 * 1_000;
 export const MONGO_REQUEST_IDENTITY_PROJECTION = {
     _id: 1,
@@ -41,7 +44,7 @@ export function normalizeRequestId(value) {
     }
     if (Buffer.isBuffer(value) || value instanceof Uint8Array)
         return normalizeUuidBytes(value);
-    if (typeof value === 'string' && UUID_PATTERN.test(value)) {
+    if (isChatRequestId(value)) {
         return value.toLowerCase();
     }
     throw new Error('invalid source request identifier');

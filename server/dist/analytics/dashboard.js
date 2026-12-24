@@ -1,3 +1,4 @@
+import { canonicalAgentSql, expandAgentIds, profileLinkMap } from '../users/profileLinks.js';
 import { reviewerIdentity } from './reviewerIdentity.js';
 import { criteriaKeysFor, isQaV2Kind } from '../prompts/scorecardRegistry.js';
 import { buildEffectiveEvaluationWhere, businessDateSql, effectiveCriteriaSql, effectiveScoreSql, } from '../effectiveEvaluations.js';
@@ -30,7 +31,7 @@ function loadRows(database, filters, identity, previous = false) {
     const where = buildEffectiveEvaluationWhere({
         from,
         to,
-        agentIds: filters.agentIds,
+        agentIds: expandAgentIds(database, filters.agentIds),
         teamLeaders: filters.teamLeaders,
         reviewers: filters.reviewers,
         reviewerIdentity: identity,
@@ -43,14 +44,15 @@ function loadRows(database, filters, identity, previous = false) {
     const score = hasAppeals ? effectiveScoreSql() : 'e.score';
     const criteria = hasAppeals ? effectiveCriteriaSql() : 'e.criteria_json';
     const whereSql = andWhere(where.sql, scorecardFilterSql(filters.scorecard, 'e', criteria));
+    const agentId = canonicalAgentSql(database, 'e.agent_id');
     const rows = database
-        .prepare(`SELECT e.id, e.agent_id, a.name AS agent_name, ${score} AS score,
+        .prepare(`SELECT e.id, ${agentId} AS agent_id, a.name AS agent_name, ${score} AS score,
               ${identity.keySql()} AS reviewer_key,
               ${criteria} AS criteria_json, e.source_metadata_json, e.created_at,
               ${businessDateSql()} AS business_date,
               ${scorecardKindSql('e', criteria)} AS scorecard
          FROM evaluations e
-         LEFT JOIN agents a ON a.id = e.agent_id
+         LEFT JOIN agents a ON a.id = ${agentId}
          ${joins}
          ${whereSql}
          ORDER BY e.created_at, e.id`)
@@ -59,7 +61,7 @@ function loadRows(database, filters, identity, previous = false) {
 }
 function unknownContactCount(database, filters, identity) {
     const where = buildEffectiveEvaluationWhere({
-        agentIds: filters.agentIds,
+        agentIds: expandAgentIds(database, filters.agentIds),
         teamLeaders: filters.teamLeaders,
         reviewers: filters.reviewers,
         reviewerIdentity: identity,
@@ -149,7 +151,8 @@ function breakdown(rows, getKey, labelForKey = (key) => (key === UNKNOWN ? 'Unkn
 }
 function agentBreakdown(database, rows, selectedIds) {
     const agents = database
-        .prepare(`SELECT id, name FROM agents ${selectedIds.length ? `WHERE id IN (${selectedIds.map(() => '?').join(',')})` : ''}
+        .prepare(`SELECT id, name FROM agents WHERE ${canonicalAgentSql(database, 'agents.id')}=id
+       ${selectedIds.length ? `AND id IN (${selectedIds.map(() => '?').join(',')})` : ''}
        ORDER BY name COLLATE NOCASE`)
         .all(...selectedIds);
     return agents.map(({ id, name }) => {
@@ -191,7 +194,7 @@ function trend(rows, previous, bucket, shift) {
 }
 function filterOptions(database, identity, scorecard) {
     const agents = database
-        .prepare('SELECT id, name AS label FROM agents ORDER BY name COLLATE NOCASE')
+        .prepare(`SELECT id, name AS label FROM agents WHERE ${canonicalAgentSql(database, 'agents.id')}=id ORDER BY name COLLATE NOCASE`)
         .all();
     const revisions = scorecard !== 'all' &&
         Boolean(database
@@ -218,6 +221,11 @@ function filterOptions(database, identity, scorecard) {
     };
 }
 export function buildAnalyticsDashboard(database, filters) {
+    const links = profileLinkMap(database);
+    filters = {
+        ...filters,
+        agentIds: [...new Set(filters.agentIds.map((id) => links.get(id) ?? id))],
+    };
     const identity = reviewerIdentity(database);
     const rows = loadRows(database, filters, identity);
     const unknownContactDateCount = unknownContactCount(database, filters, identity);
@@ -237,11 +245,12 @@ export function buildAnalyticsDashboard(database, filters) {
         not_applicable_count: 0,
     };
     const scoredAgents = new Set(rows.map((row) => row.agent_id).filter(Boolean)).size;
-    const totalAgents = database.prepare('SELECT COUNT(*) AS count FROM agents').get();
+    const options = filterOptions(database, identity, filters.scorecard);
+    const totalAgents = options.agents.length;
     return {
         unknown_contact_date_count: unknownContactDateCount,
         period_basis: 'contact',
-        filters: filterOptions(database, identity, filters.scorecard),
+        filters: options,
         applied_filters: {
             from: filters.from ?? null,
             to: filters.to ?? null,
@@ -260,8 +269,8 @@ export function buildAnalyticsDashboard(database, filters) {
                 ? round(currentAverage - previousAverage)
                 : null,
             scored_agents: scoredAgents,
-            total_agents: totalAgents.count,
-            coverage_rate: totalAgents.count ? round((scoredAgents * 100) / totalAgents.count) : 0,
+            total_agents: totalAgents,
+            coverage_rate: totalAgents ? round((scoredAgents * 100) / totalAgents) : 0,
             pass_80_rate: rows.length
                 ? round((rows.filter((row) => row.score >= 80).length * 100) / rows.length)
                 : null,

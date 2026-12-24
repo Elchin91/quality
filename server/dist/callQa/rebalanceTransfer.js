@@ -1,4 +1,5 @@
 import { nanoid } from 'nanoid';
+import { hasQaColumn } from '../qaPurpose.js';
 import { assertTransferAllowed, REBALANCE_REASON, REPAIR_REASON, } from '../reviewerAssignment/balance.js';
 import { confirmedLegacyRebalanceCandidate, legacyRebalanceCandidate, } from '../reviewerAssignment/legacyRebalance.js';
 import { reviewerReadiness } from '../reviewerAssignment/repository.js';
@@ -98,6 +99,13 @@ export function transferAutomaticCallTask(input) {
             previous_task_id: current.id,
             accounting_root_task_id: repairRoot ?? current.id,
         }), now));
+        // A transfer replaces the task ID. Retain the cancelled audit entry and
+        // count only its live successor against the operator's selection target.
+        if (hasQaColumn(db, 'qa_sample_log', 'task_id')) {
+            db.prepare(`INSERT INTO qa_sample_log(channel,task_id,agent_id,contact_date,review_date,created_at,kind,request_id,rating)
+          SELECT channel,?,agent_id,contact_date,review_date,created_at,kind,request_id,rating
+            FROM qa_sample_log WHERE channel='call' AND task_id=?`).run(replacementId, current.id);
+        }
         publishCallQaChange(db, current.id, 'qa_task.status', date.getTime());
         publishCallQaChange(db, replacementId, 'qa_task.assigned', date.getTime());
         return replacementId;

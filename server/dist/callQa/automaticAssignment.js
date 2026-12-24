@@ -2,7 +2,9 @@ import { deliveryItemExists, recordDeliveryItem } from '../qaAutomation/dailyRep
 import { ordinarySourcePredicate } from '../qaPurpose.js';
 import { directoryGroupOf, expectedCallDirection } from '../callsDirectory/groups.js';
 import { isUnusable } from '../qaUnusable/unusable.js';
-import { callTaskDeadline } from './policy.js';
+import { callTaskDeadline, readCallQaPolicy } from './policy.js';
+import { canonicalAgentId, canonicalAgentSql } from '../users/profileLinks.js';
+import { ordinaryRemaining, sampleAllowed, sampleInput, recordSample, sampleReason, } from '../qaAutomation/sampleLog.js';
 import { nanoid } from 'nanoid';
 import { bakuReviewDay, previousBakuDay } from '../qaAutomation/reviewWindow.js';
 import { operatorChannelCapacity, operatorMonthlyCapacity, quotaFor, } from '../qaAutomation/quota.js';
@@ -40,7 +42,7 @@ function currentTime(clock) {
 }
 function eligibleSource(db, id) {
     const source = db
-        .prepare(`SELECT id,external_agent_id,agent_id,call_started_at_utc,call_ended_at_utc,baku_date,
+        .prepare(`SELECT id,source_ref,external_agent_id,agent_id,call_started_at_utc,call_ended_at_utc,baku_date,
               duration_seconds,eligibility_status,eligibility_reason,eligibility_decision_version,
               recording_status,recording_storage_key,recording_mime_type,recording_size_bytes,
               direction
@@ -48,6 +50,8 @@ function eligibleSource(db, id) {
         .get(id);
     if (!source)
         return fail('not_found', 404);
+    if (source.agent_id)
+        source.agent_id = canonicalAgentId(db, source.agent_id);
     let canonical = false;
     try {
         const interval = normalizeCallInterval(source.call_started_at_utc, source.call_ended_at_utc);
@@ -70,9 +74,9 @@ function eligibleSource(db, id) {
         !db
             .prepare(`SELECT 1 FROM external_agent_mappings mappings
          WHERE mappings.source_system='m10' AND mappings.external_agent_id=?
-           AND mappings.agent_id=? AND mappings.status='confirmed'
+           AND ${canonicalAgentSql(db, 'mappings.agent_id')}=? AND mappings.status='confirmed'
            AND EXISTS(SELECT 1 FROM users agents
-             WHERE agents.agent_id=mappings.agent_id AND agents.role='agent' AND agents.active=1)`)
+             WHERE agents.agent_id=${canonicalAgentSql(db, 'mappings.agent_id')} AND agents.role='agent' AND agents.active=1)`)
             .get(source.external_agent_id, source.agent_id))
         return fail('mapping_required');
     if (source.recording_status !== 'ready' ||
@@ -116,6 +120,7 @@ export function assignAutomaticCallQaTask(input) {
         'signal',
         'reviewDate',
         'deliveryDate',
+        'sample',
     ], invalid);
     const db = requireDatabase(values.db, invalid);
     const sourceRecordId = requireIdentifier(values.sourceRecordId, invalid);
@@ -132,6 +137,17 @@ export function assignAutomaticCallQaTask(input) {
         return invalid();
     const reviewDate = values.reviewDate;
     const deliveryDate = values.deliveryDate;
+    const parsed = sampleInput
+        .optional()
+        .safeParse(values.sample === undefined
+        ? undefined
+        : captureRuntimeInput(values.sample, ['agentId', 'reviewDate', 'contactDate', 'kind'], ['requestId', 'rating'], invalid));
+    if (!parsed.success)
+        return invalid();
+    const sample = parsed.data;
+    if (sample &&
+        (sample.reviewDate !== deliveryDate || (reviewDate && sample.reviewDate !== reviewDate)))
+        return invalid();
     if (reviewDate)
         bakuReviewDay(reviewDate);
     if (deliveryDate)
@@ -146,7 +162,8 @@ export function assignAutomaticCallQaTask(input) {
             .transaction(() => {
             if (signal?.aborted)
                 fail('task_state_conflict');
-            if (deliveryItemExists(db, deliveryDate, 'call', sourceRecordId))
+            const fallback = sample?.kind === 'fill' || sample?.kind === 'recovery';
+            if (deliveryItemExists(db, deliveryDate, 'call', sourceRecordId, fallback))
                 fail('duplicate_task');
             const source = eligibleSource(db, sourceRecordId);
             if (!db
@@ -164,17 +181,36 @@ export function assignAutomaticCallQaTask(input) {
                 fail('duplicate_task');
             if (isUnusable(db, 'call', source.id))
                 fail('source_ineligible');
-            if (enforceRosterQuota && source.baku_date !== (reviewDate ?? previousBakuDay(now.ms).date))
+            if (!sample &&
+                enforceRosterQuota &&
+                source.baku_date !== (reviewDate ?? previousBakuDay(now.ms).date))
                 fail('source_ineligible');
             const recordTime = Date.parse(source.call_started_at_utc);
             if (operatorMonthlyCapacity(db, source.agent_id, recordTime).remaining === 0)
                 fail('quota_unavailable');
             if (operatorChannelCapacity(db, source.agent_id, recordTime, 'call').remaining === 0)
                 fail('quota_unavailable');
-            if (enforceRosterQuota) {
+            if (sample) {
+                const policy = readCallQaPolicy(db);
+                if (!policy.enabled ||
+                    (source.direction ?? 'in') !== 'in' ||
+                    source.duration_seconds < policy.min_inbound_seconds ||
+                    (sample.kind === 'csat' && (source.direction !== 'in' || source.duration_seconds < 30)))
+                    fail('source_ineligible');
+                if (!sampleAllowed(db, 'call', sample, {
+                    agentId: source.agent_id,
+                    contactDate: source.baku_date,
+                    createdAt: now.ms,
+                    requestId: source.source_ref.startsWith('calls-request:')
+                        ? source.source_ref.slice('calls-request:'.length)
+                        : undefined,
+                }))
+                    fail('quota_unavailable');
+            }
+            else if (enforceRosterQuota) {
                 try {
                     const quota = quotaFor(db, source.agent_id, now.ms, 'call', reviewDate);
-                    if (!quota.allowed)
+                    if (!quota.allowed || ordinaryRemaining(db, quota, reviewDate, now.ms) <= 0)
                         fail('quota_unavailable');
                 }
                 catch {
@@ -200,7 +236,7 @@ export function assignAutomaticCallQaTask(input) {
             if (signal?.aborted)
                 fail('task_state_conflict');
             const taskId = generatedId(createId);
-            const reason = 'Automatic monthly quality review';
+            const reason = sample ? sampleReason(sample) : 'Automatic monthly quality review';
             db.prepare(`INSERT INTO call_qa_tasks
            (id,source_record_id,agent_id,reviewer_user_id,status,assignment_origin,
             assigned_by_user_id,assignment_reason,assignment_explanation,deadline_at_utc,
@@ -218,6 +254,8 @@ export function assignAutomaticCallQaTask(input) {
                 selection: 'least_load_random',
             }), now.iso));
             recordDeliveryItem(db, deliveryDate, 'call', source.id, taskId);
+            if (sample)
+                recordSample(db, 'call', sample, taskId, now.ms);
             publishCallQaChange(db, taskId, 'qa_task.assigned', now.ms);
             if (db
                 .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'")

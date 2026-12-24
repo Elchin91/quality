@@ -70,6 +70,7 @@ import { createEventsRouter } from './routes/events.js';
 import { createQaPoliciesRouter } from './routes/qa-policies.js';
 import { createQaAutomationRouter } from './routes/qa-automation.js';
 import { runQaDailyCycle } from './qaAutomation/dailyRuntime.js';
+import { createRatedChatSource } from './chatQa/ratedSource.js';
 import { createCallsDirectorySyncer } from './callsDirectory/runtime.js';
 import { searchConfluence } from './confluence.js';
 import { createComplaintsRuntime } from './complaints/runtime.js';
@@ -86,6 +87,8 @@ export const chatQaRuntime = new ChatQaRuntime({
         await runQaDailyCycle({
             db,
             chatSource: () => chatQaRuntime.getOrConnectSource(),
+            ratedChatSource: () => ratedChatSource.get(),
+            prepareCall: (input) => callQaRuntime.automation.prepareSelectedCallRecording(input),
             callCycle: (callSignal, assignEnabled, syncCalls, reviewDate, deliveryDate) => callQaRuntime.automation.run(callSignal, assignEnabled, syncCalls, reviewDate, deliveryDate),
             delivery,
             signal,
@@ -93,6 +96,7 @@ export const chatQaRuntime = new ChatQaRuntime({
         });
     },
 });
+const ratedChatSource = createRatedChatSource(process.env, () => chatQaRuntime.getOrConnectSource());
 let chatAttachmentClient = null;
 try {
     chatAttachmentClient = new CallsOmniAttachmentClient(loadRecordingConfig(process.env));
@@ -105,6 +109,7 @@ const chatAttachmentFetch = createGatedAttachmentFetch(chatAttachmentClient);
 export const openChatAttachment = createChatAttachmentAccess({
     db,
     source: () => chatQaRuntime.getOrConnectSource(),
+    ratedSource: () => ratedChatSource.get(),
     client: chatAttachmentClient,
     fetchFile: chatAttachmentFetch,
 });
@@ -342,6 +347,7 @@ const closeResources = createShutdownCoordinator({
             await complaintChatSource.close();
             await callQaRuntime.close();
             await chatQaRuntime.close();
+            await ratedChatSource.close();
         },
     },
     closeServer: async () => {

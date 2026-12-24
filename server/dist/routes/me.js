@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { nanoid } from 'nanoid';
 import { db } from '../db.js';
 import { requireAgent } from '../auth.js';
+import { canonicalAgentId, relatedAgentIds } from '../users/profileLinks.js';
 import { decodeAgentComment, decodeAgentEvaluation, } from '../evaluationSerialization.js';
 import { businessDateSql, effectiveEvaluationProjection } from '../effectiveEvaluations.js';
 import { effectiveCriteriaSql, effectiveScoreSql } from '../effectiveEvaluations.js';
@@ -41,8 +42,9 @@ meRouter.get('/me/evaluations', requireAgent, (req, res) => {
     if (!parsedQuery.success)
         return res.status(400).json({ error: 'invalid query' });
     const { type, limit: lim, offset: off } = parsedQuery.data;
-    const conds = ['e.agent_id = ?'];
-    const args = [req.agentId];
+    const ids = relatedAgentIds(db, req.agentId);
+    const conds = [`e.agent_id IN (${ids.map(() => '?').join(',')})`];
+    const args = [...ids];
     if (type) {
         conds.push('e.type = ?');
         args.push(type);
@@ -96,7 +98,7 @@ meRouter.get('/me/evaluations/:id', requireAgent, (req, res) => {
          ${projection.joins}
          WHERE e.id = ?`)
         .get(req.params.id);
-    if (!row || row.agent_id !== req.agentId) {
+    if (!row?.agent_id || canonicalAgentId(db, row.agent_id) !== req.agentId) {
         return res.status(404).json({ error: 'not found' });
     }
     const comments = db
@@ -116,25 +118,27 @@ meRouter.get('/me/evaluations/:id', requireAgent, (req, res) => {
     });
 });
 meRouter.get('/me/summary', requireAgent, (req, res) => {
+    const ids = relatedAgentIds(db, req.agentId);
+    const owner = `e.agent_id IN (${ids.map(() => '?').join(',')})`;
     const projection = effectiveEvaluationProjection();
     const effectiveScore = effectiveScoreSql();
     const totals = db
         .prepare(`SELECT COUNT(*) AS total_evaluations, COALESCE(AVG(${effectiveScore}), 0) AS avg_score,
         COALESCE(SUM(${businessDateSql()} IS NULL),0) AS unknown_contact_date_count
-         FROM evaluations e ${projection.joins} WHERE e.agent_id = ?`)
-        .get(req.agentId);
+         FROM evaluations e ${projection.joins} WHERE ${owner}`)
+        .get(...ids);
     const month = bakuDate(Date.now()).slice(0, 7);
     const monthly = db
         .prepare(`SELECT COUNT(*) AS this_month_count, COALESCE(AVG(${effectiveScore}), 0) AS this_month_avg
          FROM evaluations e ${projection.joins}
-         WHERE e.agent_id = ? AND substr(${businessDateSql()}, 1, 7) = ?`)
-        .get(req.agentId, month);
+         WHERE ${owner} AND substr(${businessDateSql()}, 1, 7) = ?`)
+        .get(...ids, month);
     const trendRows = db
         .prepare(`SELECT ${businessDateSql()} AS contact_date, ${effectiveScore} AS score FROM evaluations e
          ${projection.joins}
-         WHERE e.agent_id = ? AND ${businessDateSql()} >= ? AND ${businessDateSql()} <= ?
+         WHERE ${owner} AND ${businessDateSql()} >= ? AND ${businessDateSql()} <= ?
          ORDER BY contact_date ASC`)
-        .all(req.agentId, bakuDate(Date.now() - 29 * 86_400_000), bakuDate(Date.now()));
+        .all(...ids, bakuDate(Date.now() - 29 * 86_400_000), bakuDate(Date.now()));
     const byDay = {};
     for (const r of trendRows) {
         const day = r.contact_date;
@@ -149,13 +153,13 @@ meRouter.get('/me/summary', requireAgent, (req, res) => {
     }));
     const byType = db
         .prepare(`SELECT e.type, COUNT(*) AS count, COALESCE(AVG(${effectiveScore}), 0) AS avg_score
-         FROM evaluations e ${projection.joins} WHERE e.agent_id = ?
+         FROM evaluations e ${projection.joins} WHERE ${owner}
          GROUP BY e.type`)
-        .all(req.agentId);
+        .all(...ids);
     const criteriaRows = db
         .prepare(`SELECT ${effectiveCriteriaSql()} AS criteria_json
-         FROM evaluations e ${projection.joins} WHERE e.agent_id = ?`)
-        .all(req.agentId);
+         FROM evaluations e ${projection.joins} WHERE ${owner}`)
+        .all(...ids);
     const sums = {};
     for (const r of criteriaRows) {
         const c = safeParse(r.criteria_json, {});
