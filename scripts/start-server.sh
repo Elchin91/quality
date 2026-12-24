@@ -12,6 +12,15 @@ if ! docker compose version >/dev/null 2>&1; then
 fi
 docker info >/dev/null 2>&1 || { echo 'Run: sudo bash scripts/start-server.sh' >&2; exit 1; }
 [[ -r .env ]] || { echo 'Missing server .env; use config/production/api.env.example as the template' >&2; exit 1; }
+
+# An existing CSAT deployment needs a matched API and reader. Include stopped
+# readers so discovery failures and outages cannot trigger an API-only rebuild.
+reader="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT-csat-feed" \
+  --filter 'label=com.docker.compose.service=feed')"
+if [[ -n "$reader" ]]; then
+  exec python3 -I "$ROOT/scripts/quality-sampling.py" update-csat
+fi
+
 COMPOSE=(docker compose --compatibility --project-name "$PROJECT" --project-directory "$ROOT"
   --env-file "$ROOT/.env" --file "$ROOT/compose.yaml")
 

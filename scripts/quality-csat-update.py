@@ -5,6 +5,44 @@ import re
 import sys
 
 
+def show_csat_result(raw, require):
+    """Only print validated counts and known state labels, never connector output."""
+    rows = [line[12:] for line in raw.splitlines() if line.startswith('CSAT_RESULT ')]
+    require(len(rows) == 1, 'Missing CSAT result. Check status before retrying update-csat.')
+    try:
+        result = json.loads(rows[0])
+        require(isinstance(result, dict), 'Unexpected CSAT result')
+        day = datetime.date.fromisoformat(result['reviewDate']).isoformat()
+    except (KeyError, TypeError, ValueError):
+        raise SystemExit('Invalid CSAT result')
+    success = {'complete': 'готово', 'already_processed': 'уже обработано',
+               'outside_window': 'разовый запуск вне периода, действует обычный график'}
+    problems = {
+        'daily_pending': 'утренняя выдача ещё не завершена',
+        'feed_not_ready': 'нет свежих данных CSAT',
+        'roster_not_ready': 'нет актуального декабрьского графика',
+        'automation_disabled': 'автораспределение выключено',
+        'source_unavailable': 'недоступен источник обращений',
+        'reviewer_unavailable': 'нет доступного оценщика',
+        'recording_unavailable': 'не удалось получить запись звонка',
+        'calls_disabled': 'проверки звонков отключены',
+        'interrupted': 'выдача прервана',
+    }
+    failed = False
+    print('Quality работает. Отбор CSAT за период до', day, 'включительно.')
+    for channel, label in (('chat', 'Чаты'), ('call', 'Звонки')):
+        row = result.get(channel)
+        require(isinstance(row, dict), 'Missing CSAT channel')
+        state, count = row.get('state'), row.get('assigned')
+        require(type(count) is int and count >= 0 and isinstance(state, str) and
+                (state in success or state in problems), 'Invalid CSAT channel result')
+        message = success[state] if state in success else f'{problems[state]} ({state})'
+        print(f'{label} · новых заданий {count} · {message}')
+        failed |= state in problems
+    require(not failed, 'Проверьте указанный статус и повторите update-csat. Выданные задания сохранены.')
+    print('Следующая автоматическая выдача запланирована на 09:00 по Баку.')
+
+
 def verify_feedback(raw):
     try:
         row = json.loads(raw)
@@ -44,6 +82,10 @@ def upgrade(service, image_id, *, run, field, container, project, projector):
     if not re.fullmatch('sha256:[a-f0-9]{64}', current):
         raise SystemExit('Invalid active CSAT reader image')
     if current == image_id:
+        # The hourly CSAT snapshot can recover before the next reader poll.
+        # Refresh the isolated copy now, then check the persisted result.
+        verify_feedback(run('exec', active, *projector, '--once', context='Quality CSAT refresh',
+                            diagnostic=True))
         check(active)
     else:
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dt%H%M%S%fz')

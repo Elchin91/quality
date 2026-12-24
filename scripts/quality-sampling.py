@@ -47,6 +47,17 @@ def safe_diagnostic(raw):
     if isinstance(status, dict) and status.get('state') in (
             'unconfigured', 'unavailable', 'invalid', 'incomplete', 'upstream_error', 'ready', 'stale'):
         report['state'] = status['state']
+        reasons = {
+            'upstream_error': 'Источник CSAT сообщил об ошибке обновления или повреждён маркер ошибки.',
+            'stale': 'Данные CSAT устарели. Последнее обновление было более трёх часов назад.',
+            'incomplete': 'Набор данных CSAT неполный или не прошёл проверку целостности.',
+        }
+        if status['state'] in reasons:
+            report['reason'] = reasons[status['state']]
+            at = status.get('refreshedAt')
+            if type(at) is int and 946684800000 <= at < 4102444800000:
+                baku = datetime.timezone(datetime.timedelta(hours=4))
+                report['refreshedAt'] = datetime.datetime.fromtimestamp(at / 1000, baku).isoformat()
     coverage = result.get('coverage')
     for channel in ('chat', 'call'):
         row = coverage.get(channel) if isinstance(coverage, dict) else None
@@ -56,7 +67,7 @@ def safe_diagnostic(raw):
             if row.get('error') in ('exact_reader_unavailable', 'exact_read_failed'):
                 report[channel]['error'] = row['error']
     if report:
-        print(json.dumps(report), flush=True)
+        print(json.dumps(report, ensure_ascii=False), flush=True)
 
 
 def run(*args, data=None, env=None, context='Docker', allow_error=False, diagnostic=False):
@@ -70,46 +81,34 @@ def run(*args, data=None, env=None, context='Docker', allow_error=False, diagnos
         # Docker and Compose can echo environment values. Only surface safe CLI codes.
         lines = result.stderr.decode(errors='replace').strip().splitlines()
         code = lines[-1] if lines and re.fullmatch('[a-z0-9_]{3,96}', lines[-1]) else ''
+        if diagnostic and code != 'csat_check_failed':
+            code = ''
         raise SystemExit(f'{context} failed. {code}'.rstrip())
     return result.stdout.decode().strip()
 
 
+def csat_helper(name):
+    helper = ROOT / 'scripts/quality-csat-update.py'
+    require(helper.resolve() == helper and helper.is_file(), 'Missing CSAT update helper')
+    return runpy.run_path(str(helper))[name]
+
+
 def show_csat_result(raw):
-    """Only print validated counts and known state labels, never connector output."""
-    rows = [line[12:] for line in raw.splitlines() if line.startswith('CSAT_RESULT ')]
-    require(len(rows) == 1, 'Missing CSAT result. Check status before retrying update-csat.')
+    csat_helper('show_csat_result')(raw, require)
+
+
+def verified_override(path):
+    # Pin the image-only override even if both checkouts were edited together.
+    expected = b'services:\n  api:\n    image: "${QUALITY_SAMPLING_IMAGE:?}"\n    pull_policy: never\n'
     try:
-        result = json.loads(rows[0])
-        require(isinstance(result, dict), 'Unexpected CSAT result')
-        day = datetime.date.fromisoformat(result['reviewDate']).isoformat()
-    except (KeyError, TypeError, ValueError):
-        raise SystemExit('Invalid CSAT result')
-    success = {'complete': 'готово', 'already_processed': 'уже обработано',
-               'outside_window': 'разовый запуск вне периода, действует обычный график'}
-    problems = {
-        'daily_pending': 'утренняя выдача ещё не завершена',
-        'feed_not_ready': 'нет свежих данных CSAT',
-        'roster_not_ready': 'нет актуального декабрьского графика',
-        'automation_disabled': 'автораспределение выключено',
-        'source_unavailable': 'недоступен источник обращений',
-        'reviewer_unavailable': 'нет доступного оценщика',
-        'recording_unavailable': 'не удалось получить запись звонка',
-        'calls_disabled': 'проверки звонков отключены',
-        'interrupted': 'выдача прервана',
-    }
-    failed = False
-    print('Quality работает. Отбор CSAT за период до', day, 'включительно.')
-    for channel, label in (('chat', 'Чаты'), ('call', 'Звонки')):
-        row = result.get(channel)
-        require(isinstance(row, dict), 'Missing CSAT channel')
-        state, count = row.get('state'), row.get('assigned')
-        require(type(count) is int and count >= 0 and isinstance(state, str) and
-                (state in success or state in problems), 'Invalid CSAT channel result')
-        message = success[state] if state in success else f'{problems[state]} ({state})'
-        print(f'{label} · новых заданий {count} · {message}')
-        failed |= state in problems
-    require(not failed, 'Проверьте указанный статус и повторите update-csat. Выданные задания сохранены.')
-    print('Следующая автоматическая выдача запланирована на 09:00 по Баку.')
+        if path.resolve(strict=True) != path or not path.is_file():
+            return False
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), 'rb') as source:
+            regular = stat.S_ISREG(os.fstat(source.fileno()).st_mode)
+            return regular and source.read(len(expected) + 1) == expected
+    except (OSError, RuntimeError):
+        return False
 
 
 def read_private(path):
@@ -290,12 +289,16 @@ class Deployment:
                 (checkout / '.env').is_file() and (checkout / 'compose.yaml').is_file(),
                 'Expected existing Quality Compose deployment')
         files = labels.get('com.docker.compose.project.config_files', '').split(',')
-        require(files[0] == str(checkout / 'compose.yaml') and
-                all(f == str(CONFIG / 'quality-release.yaml') for f in files[1:]),
+        override = CONFIG / 'quality-release.yaml'
+        previous = checkout.parent / 'quality-8adbf72/config/production/quality-release.yaml'
+        require(verified_override(override), 'Invalid Quality release override')
+        require(files[0] == str(checkout / 'compose.yaml') and (
+                len(files) == 1 or files[1:] == [str(override)] or
+                (checkout.name == 'quality' and files[1:] == [str(previous)] and verified_override(previous))),
                 'Additional server overrides detected, refusing to drop them')
         command = ['compose', '--compatibility', '--project-name', PROJECT, '--project-directory', str(checkout),
                    '--env-file', str(checkout / '.env'), '--file', str(checkout / 'compose.yaml'),
-                   '--file', str(CONFIG / 'quality-release.yaml')]
+                   '--file', str(override)]
         config = json.loads(run(*command, 'config', '--format', 'json',
                                 env={'QUALITY_SAMPLING_IMAGE': self.image}, context='Quality Compose config'))
         api = config['services']['api']
@@ -427,9 +430,7 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
                 field(feed, 'HostConfig.NetworkMode') == 'none', 'Invalid feed isolation')
 
     def upgrade_reader(self, image_id):
-        helper = ROOT / 'scripts/quality-csat-update.py'
-        require(helper.resolve() == helper and helper.is_file(), 'Missing CSAT update helper')
-        upgrade = runpy.run_path(str(helper))['upgrade']
+        upgrade = csat_helper('upgrade')
         upgrade(self, image_id, run=run, field=field, container=container, project=PROJECT, projector=PROJECTOR)
 
     def launch_csat(self, image_id):
@@ -472,6 +473,7 @@ def main():
     if args.action in ('update', 'update-csat'):
         image_id = deployment.release_image(True)
         if args.action == 'update-csat':
+            deployment.compose()
             deployment.upgrade_reader(image_id)
         deployment.install_api(image_id)
         if args.action == 'update-csat':
