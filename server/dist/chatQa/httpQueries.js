@@ -54,7 +54,7 @@ function interactionDto(db, row) {
         task: row.task_id
             ? {
                 id: row.task_id,
-                ...csat.adminCsatFields(row.selected_by_csat),
+                ...csat.adminCsatFields(row.selected_by_csat, row.csat_signal),
                 status: row.task_status,
                 reviewer_user_id: row.reviewer_user_id,
                 reviewer_name: row.reviewer_name,
@@ -193,8 +193,8 @@ function taskDto(row, admin, assignment = null) {
         assignment_origin: row.assignment_origin,
         assignment_explanation: row.assignment_explanation,
         ...(admin
-            ? csat.adminCsatFields(row.selected_by_csat)
-            : csat.reviewerCsatFields(row.csat_rating)),
+            ? csat.adminCsatFields(row.selected_by_csat, row.csat_signal)
+            : csat.reviewerCsatFields(row.csat_rating, row.csat_signal, row.csat_feedback)),
         status: row.status,
         deadline_at: row.deadline_at,
         contact_started_at: contact.startedAt,
@@ -276,7 +276,7 @@ export function listReviewerTasks(db, reviewerId, input, now) {
 export function reviewerTaskDetail(db, taskId, reviewerId, now = Date.now()) {
     const row = db
         .prepare(`SELECT tasks.*,agents.name agent_name,si.channels_json,si.client_message_count,
-     ${csat.reviewerCsatSql(db, 'chat')},
+     ${csat.reviewerCsatSql(db, 'chat', true)},
      si.agent_message_count,si.attachment_count,si.transcript_json,si.completed_at_utc closed_at_utc
      FROM chat_qa_tasks tasks JOIN source_interactions si ON si.id=tasks.interaction_id
      JOIN agents ON agents.id=tasks.agent_id WHERE tasks.id=? AND tasks.reviewer_user_id=?`)

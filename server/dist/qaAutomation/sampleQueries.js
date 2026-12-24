@@ -26,6 +26,15 @@ export function createSampleSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS qa_sample_subject ON qa_sample_log(agent_id,contact_date,kind);
     CREATE INDEX IF NOT EXISTS qa_sample_request ON qa_sample_log(request_id) WHERE request_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS qa_csat_selections(
+      channel TEXT NOT NULL, task_id TEXT NOT NULL, request_id TEXT NOT NULL,
+      version INTEGER NOT NULL, tier TEXT NOT NULL CHECK(tier IN ('high','priority','standard','escalation')),
+      reason TEXT NOT NULL, slot TEXT NOT NULL CHECK(slot IN ('high','priority','standard')),
+      comment TEXT NOT NULL CHECK(length(comment)<=1500),
+      highlights TEXT NOT NULL CHECK(json_valid(highlights)),
+      PRIMARY KEY(channel,task_id),
+      FOREIGN KEY(channel,task_id) REFERENCES qa_sample_log(channel,task_id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS qa_sample_passes(
       review_date TEXT NOT NULL, channel TEXT NOT NULL, kind TEXT NOT NULL,
       completed_at INTEGER NOT NULL,
@@ -48,14 +57,19 @@ export function activeSamples(db, agentId, month) {
     const result = [];
     if (!hasQaColumn(db, 'qa_sample_log', 'kind'))
         return result;
+    const selections = hasQaColumn(db, 'qa_csat_selections', 'slot');
+    const detail = selections
+        ? 'LEFT JOIN qa_csat_selections s ON s.channel=l.channel AND s.task_id=l.task_id AND s.request_id=l.request_id'
+        : '';
     const ids = relatedAgentIds(db, agentId);
     for (const channel of ['chat', 'call']) {
         const table = channel + '_qa_tasks';
         if (!hasQaColumn(db, table, 'id'))
             continue;
         const rows = db
-            .prepare(`SELECT l.kind,l.contact_date,l.review_date,l.request_id FROM qa_sample_log l
+            .prepare(`SELECT l.kind,l.contact_date,l.review_date,l.request_id,${selections ? 's.slot' : 'NULL AS slot'} FROM qa_sample_log l
       JOIN ${table} t ON t.id=l.task_id AND t.status<>'cancelled'
+      ${detail}
       WHERE l.channel=? AND l.agent_id IN (${ids.map(() => '?').join(',')})
         AND l.contact_date BETWEEN ? AND ?`)
             .all(channel, ...ids, month + '-01', month + '-31');

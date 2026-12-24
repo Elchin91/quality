@@ -21,6 +21,7 @@ import { callDirectionSql } from '../callsDirectory/groups.js';
 import { automationDailyStatus } from '../qaAutomation/dailyStatus.js';
 import { reconcileDailyDeliveries } from '../qaAutomation/dailyRepository.js';
 import { csatStatus } from '../qaAutomation/csatFeed.js';
+import { createCsatTriggersRouter } from '../qaAutomation/csatTriggersRouter.js';
 import { selectionStatus } from '../qaAutomation/samplingStatus.js';
 import { canonicalAgentSql, profileLinkMap } from '../users/profileLinks.js';
 import { ordinaryChatSourceSql } from '../chatQa/ratedSchema.js';
@@ -119,6 +120,7 @@ function reviewerBoard(db, readiness, nowMs, reviewerMonth = bakuMonth(nowMs)) {
 }
 export function createQaAutomationRouter(db, options = {}) {
     const router = Router();
+    router.use('/admin/csat-triggers', requireRole('admin'), createCsatTriggersRouter(db));
     router.use(['/admin/chat-qa/automation', '/admin/call-qa/automation'], requireRole('admin'));
     for (const base of ['/admin/chat-qa/automation', '/admin/call-qa/automation']) {
         router.get([`${base}/status`, `${base}/preview`], (_req, res) => {

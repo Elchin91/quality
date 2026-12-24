@@ -3,6 +3,23 @@ import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createCsatSchema, CSAT_PROJECTION, csatStatus, refreshCsat } from './csatFeed.js';
+import { projectionFeedback } from './csatFeedback.js';
+export function readProjectionStatus(db, now) {
+    return db.transaction(() => {
+        const status = csatStatus(db, now);
+        const feedback = projectionFeedback(db);
+        if (feedback.feedbackVersion === 1) {
+            const expected = status.chat + status.call;
+            if (feedback.feedbackRows !== expected ||
+                db
+                    .prepare('SELECT count(*) FROM qa_csat_ratings JOIN qa_csat_feedback USING(request_id)')
+                    .pluck()
+                    .get() !== expected)
+                status.state = 'incomplete';
+        }
+        return { ...status, ...feedback };
+    })();
+}
 function requireDirectory(path) {
     if (!isAbsolute(path) || !lstatSync(path).isDirectory() || realpathSync(path) !== path)
         throw new Error('invalid feed location');
@@ -28,7 +45,8 @@ export function publishCsat(source, output, now) {
         db.pragma('trusted_schema=OFF');
         db.pragma('secure_delete=ON');
         createCsatSchema(db);
-        return refreshCsat(db, now, source, true);
+        refreshCsat(db, now, source, true, 'publish');
+        return readProjectionStatus(db, now);
     }
     finally {
         db.close();
@@ -44,7 +62,8 @@ function main() {
         const db = new Database(join(dir, CSAT_PROJECTION), { readonly: true, fileMustExist: true });
         try {
             const now = Date.now();
-            const status = csatStatus(db, now);
+            db.pragma('trusted_schema=OFF');
+            const status = readProjectionStatus(db, now);
             console.log(JSON.stringify(status));
             if (status.state !== 'ready' || !status.attemptedAt || now - status.attemptedAt > 15 * 60000)
                 process.exitCode = 1;

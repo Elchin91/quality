@@ -175,6 +175,7 @@ export function listCallCatalog(db, query) {
                 assignmentStatus: taskIsCoherent ? row.task_status : 'unassigned',
                 taskId: taskIsCoherent ? row.task_id : null,
                 ...(taskIsCoherent && row.selected_by_csat === 1 && { selectedByCsat: true }),
+                ...(taskIsCoherent && row.csat_signal && { csatSignal: row.csat_signal }),
                 taskVersion: taskIsCoherent ? row.task_version : null,
                 firstSeenAt: row.first_seen_at,
                 lastSeenAt: row.last_seen_at,

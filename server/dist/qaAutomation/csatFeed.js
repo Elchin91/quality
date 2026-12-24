@@ -3,6 +3,7 @@ import { existsSync, readFileSync, lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { bakuReviewDay } from './reviewWindow.js';
 import { bakuMonth, bakuMonthBounds } from './types.js';
+import { EMPTY_FEEDBACK, ensureFeedbackStorage, maskCsatComment, projectionFeedback, purgeFeedback, saveFeedback, sourceFeedback, } from './csatFeedback.js';
 const VIEW = 'dlh.market_research_landing.vw_m10_service_csat_realtime_dashboard';
 const FORMAT = 'm10-service-csat-details-v1';
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -21,6 +22,7 @@ export function createCsatSchema(db) {
       state TEXT NOT NULL, chat INTEGER NOT NULL, call INTEGER NOT NULL
     );
   `);
+    ensureFeedbackStorage(db);
 }
 export function csatStatus(db, now) {
     const row = db
@@ -74,9 +76,14 @@ function checkedAnswer(row, today, max) {
         throw new SnapshotFailure('invalid');
     bakuReviewDay(row.surveyDate);
     row.requestId = row.requestId.toLowerCase();
+    if (typeof row.comment !== 'string' ||
+        !Number.isInteger(row.reasons) ||
+        row.reasons < 0 ||
+        row.reasons > 31)
+        throw new SnapshotFailure('invalid');
+    row.comment = maskCsatComment(row.comment);
 }
-/** The web service has access only to this four-column projection. The isolated
- * publisher validates completeness against the previous good source snapshot. */
+/** The web service sees only the low ratings and their masked feedback. */
 function projection(dir, now, previous, from) {
     if (!isAbsolute(dir))
         throw new SnapshotFailure('invalid');
@@ -104,8 +111,14 @@ function projection(dir, now, previous, from) {
             const today = new Date(now + 4 * 3600000).toISOString().slice(0, 10);
             const all = new Map();
             const counts = { chat: 0, call: 0 };
+            const { feedbackVersion, feedbackRows } = projectionFeedback(src);
+            if (feedbackVersion && feedbackRows !== meta.chat + meta.call)
+                throw new SnapshotFailure('incomplete');
             for (const row of src
-                .prepare('SELECT request_id requestId,channel,survey_date surveyDate,rating FROM qa_csat_ratings')
+                .prepare(`SELECT r.request_id requestId,r.channel,r.survey_date surveyDate,r.rating,
+             ${feedbackVersion ? 'f.comment, f.reasons' : EMPTY_FEEDBACK}
+           FROM qa_csat_ratings r
+           ${feedbackVersion ? 'JOIN qa_csat_feedback f ON f.request_id=r.request_id' : ''}`)
                 .iterate()) {
                 checkedAnswer(row, today, 3);
                 counts[row.channel]++;
@@ -118,7 +131,7 @@ function projection(dir, now, previous, from) {
             if (counts.chat !== meta.chat || counts.call !== meta.call)
                 throw new SnapshotFailure('incomplete');
             const state = now - attempt > 3 * RETRY_MS ? 'unavailable' : meta.state;
-            return { at, all, state };
+            return { at, all, state, feedbackVersion };
         })();
     }
     catch (error) {
@@ -161,8 +174,9 @@ function snapshot(dir, now, previous, from) {
             throw new SnapshotFailure('incomplete');
         const all = new Map();
         const today = new Date(now + 4 * 3600000).toISOString().slice(0, 10);
+        const feedback = sourceFeedback(src);
         const rows = src
-            .prepare(`SELECT request_id requestId,day surveyDate,rating,
+            .prepare(`SELECT request_id requestId,day surveyDate,rating,${feedback.sql},
       CASE channel WHEN 'Çat' THEN 'chat' ELSE 'call' END channel FROM facts
       WHERE day>=? AND channel IN ('Çat','Zəng mərkəzi') AND rating IS NOT NULL`)
             .iterate(from);
@@ -172,7 +186,12 @@ function snapshot(dir, now, previous, from) {
                 throw new SnapshotFailure('invalid');
             all.set(row.requestId, row);
         }
-        return { at, all, state: upstreamFailed(dir, at) ? 'upstream_error' : 'ready' };
+        return {
+            at,
+            all,
+            state: upstreamFailed(dir, at) ? 'upstream_error' : 'ready',
+            feedbackVersion: feedback.version,
+        };
     }
     catch (error) {
         if (error instanceof SnapshotFailure)
@@ -183,8 +202,7 @@ function snapshot(dir, now, previous, from) {
         src.close();
     }
 }
-/** No comments, free text, phone numbers, names or credentials enter Quality.
- * Only the last two survey months need to be kept for month-boundary retries. */
+/** Keep ratings and sanitized feedback for the same two survey months. */
 export function refreshCsat(db, now, dir = process.env.QUALITY_CSAT_DIR ?? '', force = false, mode = 'source') {
     const previous = csatStatus(db, now);
     if (!force &&
@@ -193,11 +211,12 @@ export function refreshCsat(db, now, dir = process.env.QUALITY_CSAT_DIR ?? '', f
         now - previous.attemptedAt < RETRY_MS)
         return previous;
     const from = bakuMonth(bakuMonthBounds(bakuMonth(now)).start - 1) + '-01';
+    ensureFeedbackStorage(db);
     const save = db.prepare(`INSERT OR REPLACE INTO qa_csat_status(id,state,attempted_at,refreshed_at,chat,call)
     VALUES(1,@state,@attemptedAt,@refreshedAt,@chat,@call)`);
     try {
-        const read = mode === 'source' ? snapshot : projection;
-        const { at, all, state } = read(dir, now, previous, from);
+        const read = mode === 'projection' ? projection : snapshot;
+        const { at, all, state, feedbackVersion } = read(dir, now, previous, from);
         const counts = { chat: 0, call: 0 };
         const pending = new Map();
         for (const answer of all.values()) {
@@ -206,12 +225,13 @@ export function refreshCsat(db, now, dir = process.env.QUALITY_CSAT_DIR ?? '', f
             pending.set(answer.requestId, answer);
             counts[answer.channel]++;
         }
-        db.transaction(() => {
+        const feedbackRows = db
+            .transaction(() => {
             const current = csatStatus(db, now);
             if ((current.refreshedAt ?? 0) > at)
                 throw new SnapshotFailure('incomplete');
             const remove = [];
-            const validate = mode === 'source' || current.refreshedAt === at;
+            const validate = mode !== 'projection' || current.refreshedAt === at;
             for (const row of db
                 .prepare('SELECT request_id requestId,channel,survey_date surveyDate,rating FROM qa_csat_ratings')
                 .iterate()) {
@@ -232,20 +252,38 @@ export function refreshCsat(db, now, dir = process.env.QUALITY_CSAT_DIR ?? '', f
             const add = db.prepare('INSERT INTO qa_csat_ratings(request_id,channel,survey_date,rating) VALUES(@requestId,@channel,@surveyDate,@rating)');
             for (const answer of pending.values())
                 add.run(answer);
+            const rows = saveFeedback(db, all);
+            if (rows !== counts.chat + counts.call)
+                throw new SnapshotFailure('incomplete');
+            if (mode === 'publish' && db.pragma('user_version', { simple: true }) !== feedbackVersion)
+                db.pragma(`user_version=${feedbackVersion}`);
             save.run({
                 state,
                 attemptedAt: now,
                 refreshedAt: at,
                 ...counts,
             });
-        }).immediate();
+            return rows;
+        })
+            .immediate();
+        return { ...csatStatus(db, now), feedbackVersion, feedbackRows };
     }
     catch (error) {
-        save.run({
-            ...csatStatus(db, now),
-            attemptedAt: now,
-            state: error instanceof SnapshotFailure ? error.state : 'unavailable',
-        });
+        db.transaction(() => {
+            const current = csatStatus(db, now);
+            // A publisher outage must not extend the private retention window.
+            if (db.prepare('DELETE FROM qa_csat_ratings WHERE survey_date<?').run(from).changes) {
+                purgeFeedback(db);
+                const count = db.prepare('SELECT COUNT(*) FROM qa_csat_ratings WHERE channel=?').pluck();
+                current.chat = Number(count.get('chat'));
+                current.call = Number(count.get('call'));
+            }
+            save.run({
+                ...current,
+                attemptedAt: now,
+                state: error instanceof SnapshotFailure ? error.state : 'unavailable',
+            });
+        }).immediate();
     }
     return csatStatus(db, now);
 }

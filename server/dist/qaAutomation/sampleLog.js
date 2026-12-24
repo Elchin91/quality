@@ -7,6 +7,7 @@ import { activeSamples, sampleCounts, workDates } from './sampleQueries.js';
 import { previousBakuDay } from './reviewWindow.js';
 import { readDelivery } from './dailyRepository.js';
 import { csatStatus } from './csatFeed.js';
+import { eligibleRound, recordSelection, roundCapacity, roundSchema } from './csatPriority.js';
 export { sampleCounts, workDates } from './sampleQueries.js';
 const fields = {
     agentId: z.string().min(1).max(200),
@@ -20,6 +21,7 @@ export const sampleInput = z.discriminatedUnion('kind', [
         kind: z.literal('csat'),
         requestId: z.string().uuid(),
         rating: z.number().int().min(1).max(3),
+        round: roundSchema.optional(),
     })
         .strict(),
     z.object({ ...fields, kind: z.literal('recovery') }).strict(),
@@ -85,13 +87,18 @@ export function budgetFor(db, q, reviewDate, now, launch = false) {
         group: q.group,
     });
     if (!recovery || (!recovery.missing && !recovery.issue))
-        return { ...budget, split: undefined };
+        return {
+            ...budget,
+            split: undefined,
+            futurePlaces: launch ? 0 : Math.max(0, q.target - q.due),
+        };
     const room = recovery.issue
         ? 0
         : Math.max(0, Math.min(q.target, q.due) - used - recovery.missing);
     const split = { through: recovery.through, earlier: recovery.remaining, later: room };
     return {
         ...budget,
+        futurePlaces: 0,
         split,
         csat: Math.min(budget.csat, split.earlier + split.later),
         // A recovering operator's last scheduled shift cannot be deferred to a
@@ -141,6 +148,9 @@ export function sampleAllowed(db, channel, sample, evidence) {
             .get(sample.requestId) !== 1)
         return false;
     if (budget.csat <= 0 ||
+        (sample.round &&
+            (!eligibleRound(db, sample.requestId, sample.round) ||
+                !roundCapacity(db, sample.agentId, q.month, budget.csatTarget, sample.round, budget.futurePlaces))) ||
         sample.requestId !== evidence.requestId?.toLowerCase() ||
         activeSamples(db, sample.agentId, q.month).some((x) => x.request_id === sample.requestId))
         return false;
@@ -154,4 +164,6 @@ export function recordSample(db, channel, sample, taskId, now) {
         throw new Error('sample must accompany task');
     db.prepare(`INSERT INTO qa_sample_log(channel,task_id,agent_id,contact_date,review_date,created_at,kind,request_id,rating)
     VALUES(?,?,?,?,?,?,?,?,?)`).run(channel, taskId, sample.agentId, sample.contactDate, sample.reviewDate, now, sample.kind, sample.kind === 'csat' ? sample.requestId : null, sample.kind === 'csat' ? sample.rating : null);
+    if (sample.kind === 'csat')
+        recordSelection(db, channel, taskId, sample.requestId, sample.round);
 }

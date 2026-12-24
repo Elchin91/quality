@@ -91,7 +91,7 @@ async function ordinaryChats(input, subjects, first) {
     }
     return { list, failed, retry };
 }
-export async function candidates(input, kind, subjects) {
+export async function candidates(input, kind, subjects, acceptRequest) {
     const { db, channel, reviewDate, signal } = input;
     const first = reviewDate.slice(0, 7) + '-01';
     const agents = subjects.map((s) => s.agentId);
@@ -105,7 +105,9 @@ export async function candidates(input, kind, subjects) {
             rated: kind === 'csat',
         });
         return {
-            list: records.map((row) => ({
+            list: records
+                .filter((row) => !acceptRequest || (row.request_id && acceptRequest(row.request_id)))
+                .map((row) => ({
                 id: row.id,
                 agentId: row.agent_id,
                 contactDate: row.baku_date,
@@ -117,7 +119,7 @@ export async function candidates(input, kind, subjects) {
     }
     if (kind !== 'csat')
         return ordinaryChats(input, subjects, first);
-    const scores = csatRatings(db, 'chat', reviewDate.slice(0, 7));
+    const scores = csatRatings(db, 'chat', reviewDate.slice(0, 7)).filter((x) => !acceptRequest || acceptRequest(x.requestId));
     if (!scores.length)
         return { list: [], failed: false };
     const lookup = new Map(scores.map((row) => [row.requestId, row.rating]));

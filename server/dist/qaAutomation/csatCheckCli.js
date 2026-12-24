@@ -7,6 +7,7 @@ import { listRatedChatCandidates } from '../chatQa/ratedRequest.js';
 import { loadChatSourceConfig } from '../chatQa/sourceConfig.js';
 import { isChatRequestId } from '../chatQa/sourceRequestIdentity.js';
 import { csatRatings, refreshConfiguredCsat } from './csatFeed.js';
+import { FEEDBACK_COLUMNS } from './csatFeedback.js';
 import { bakuReviewDay, previousBakuDay } from './reviewWindow.js';
 /** Counts only. Availability here precedes the on-demand 5+5 and audio checks.
  * The same exact reader and task exclusions are used as in the morning delivery. */
@@ -88,6 +89,13 @@ export async function checkCsatCoverage(db, source, through, signal) {
         return { ...base, chat: { received: chatIds.length, error: 'exact_read_failed' } };
     }
 }
+/** A read-only preview must never target the main tables, including on an older Quality DB. */
+export function prepareCsatPreview(db) {
+    db.pragma('temp_store=MEMORY');
+    db.exec(`CREATE TEMP TABLE qa_csat_ratings AS SELECT * FROM main.qa_csat_ratings LIMIT 0;
+    CREATE TEMP TABLE qa_csat_status AS SELECT * FROM main.qa_csat_status LIMIT 0;
+    CREATE TEMP TABLE qa_csat_feedback ${FEEDBACK_COLUMNS};`);
+}
 async function main() {
     const { values } = parseArgs({
         strict: true,
@@ -113,13 +121,8 @@ async function main() {
     });
     let source = null;
     try {
-        if (values.preview) {
-            db.pragma('temp_store=MEMORY');
-            // Shadow the two feed tables on a read-only connection. Catalog, profile and
-            // task joins see the proposed data without changing the active selection.
-            db.exec(`CREATE TEMP TABLE qa_csat_ratings AS SELECT * FROM main.qa_csat_ratings LIMIT 0;
-        CREATE TEMP TABLE qa_csat_status AS SELECT * FROM main.qa_csat_status LIMIT 0;`);
-        }
+        if (values.preview)
+            prepareCsatPreview(db);
         const status = refreshConfiguredCsat(db, now, undefined, undefined, true);
         if (status.state !== 'ready' || values['import-only']) {
             console.log(JSON.stringify({ status }));

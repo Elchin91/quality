@@ -8,6 +8,7 @@ import { registerCallQaRuntimeFunctions } from '../callQa/schema.js';
 import { MysqlChatSourceClient } from '../chatQa/mysqlSource.js';
 import { loadChatSourceConfig } from '../chatQa/sourceConfig.js';
 import { refreshConfiguredCsat } from './csatFeed.js';
+import { attachExistingSelections } from './csatPriority.js';
 import { launchDay, launchState } from './sampleLog.js';
 import { runSupplemental } from './supplemental.js';
 /** No ordinary draw, reviewer rebalance, source resync or recovery activation.
@@ -15,29 +16,46 @@ import { runSupplemental } from './supplemental.js';
 export async function runCsatLaunch(input) {
     const { db, clock, signal } = input;
     const reviewDate = launchDay(clock().getTime());
-    async function issue(channel) {
-        let assigned = 0;
-        for (let chunk = 0; chunk < 100; chunk++) {
+    const progress = { chat: { state: '', assigned: 0 }, call: { state: '', assigned: 0 } };
+    // Alternate the channels at tier boundaries so Mixed never spends the
+    // last place on a lower-priority chat just because that job ran first.
+    for (let chunk = 0; chunk < 100; chunk++) {
+        for (const channel of ['chat', 'call']) {
+            const row = progress[channel];
+            if (row.state)
+                continue;
             signal.throwIfAborted();
             const state = launchState(db, channel, reviewDate, clock().getTime());
-            if (state !== 'ready')
-                return { state, assigned };
-            if (channel === 'call' && !readCallQaPolicy(db).enabled)
-                return { state: 'calls_disabled', assigned };
-            const result = await runSupplemental({ ...input, channel, reviewDate, phase: 'launch' });
-            assigned += result.assigned;
+            if (state !== 'ready') {
+                row.state = state;
+                continue;
+            }
+            if (channel === 'call' && !readCallQaPolicy(db).enabled) {
+                row.state = 'calls_disabled';
+                continue;
+            }
+            const other = channel === 'chat' ? 'call' : 'chat';
+            const result = await runSupplemental({
+                ...input,
+                channel,
+                reviewDate,
+                phase: 'launch',
+                coordinateLaunch: !progress[other].state,
+            });
+            row.assigned += result.assigned;
             if (result.problem)
-                return { state: result.problem, assigned };
-            if (result.done) {
+                row.state = result.problem;
+            else if (result.done) {
                 const after = launchState(db, channel, reviewDate, clock().getTime());
-                return { state: after === 'already_processed' ? 'complete' : 'interrupted', assigned };
+                row.state = after === 'already_processed' ? 'complete' : 'interrupted';
             }
         }
-        return { state: 'interrupted', assigned };
+        if (progress.chat.state && progress.call.state)
+            break;
     }
-    const chat = await issue('chat');
-    const call = await issue('call');
-    return { reviewDate, chat, call };
+    for (const row of Object.values(progress))
+        row.state ||= 'interrupted';
+    return { reviewDate, ...progress };
 }
 async function main() {
     const data = process.env.DATA_DIR;
@@ -52,7 +70,12 @@ async function main() {
     try {
         registerCallQaRuntimeFunctions(db);
         db.pragma('foreign_keys = ON');
-        refreshConfiguredCsat(db, Date.now(), undefined, undefined, true);
+        const status = refreshConfiguredCsat(db, Date.now(), undefined, undefined, true);
+        if (status.state !== 'ready' ||
+            status.feedbackVersion !== 1 ||
+            status.feedbackRows !== status.chat + status.call)
+            throw new Error('incomplete CSAT feedback');
+        attachExistingSelections(db);
         const result = await runCsatLaunch({
             db,
             clock: () => new Date(),

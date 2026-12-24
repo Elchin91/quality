@@ -105,6 +105,12 @@ export function transferAutomaticCallTask(input) {
             db.prepare(`INSERT INTO qa_sample_log(channel,task_id,agent_id,contact_date,review_date,created_at,kind,request_id,rating)
           SELECT channel,?,agent_id,contact_date,review_date,created_at,kind,request_id,rating
             FROM qa_sample_log WHERE channel='call' AND task_id=?`).run(replacementId, current.id);
+            if (hasQaColumn(db, 'qa_csat_selections', 'task_id')) {
+                db.prepare(`INSERT INTO qa_csat_selections
+              (channel,task_id,request_id,version,tier,reason,slot,comment,highlights)
+             SELECT channel,?,request_id,version,tier,reason,slot,comment,highlights
+               FROM qa_csat_selections WHERE channel='call' AND task_id=?`).run(replacementId, current.id);
+            }
         }
         publishCallQaChange(db, current.id, 'qa_task.status', date.getTime());
         publishCallQaChange(db, replacementId, 'qa_task.assigned', date.getTime());

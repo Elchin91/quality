@@ -1,5 +1,5 @@
 import { callCatalogColumns, sortQueryShape } from '../qaAdminTableOrders.js';
-import { reviewerCsatFields } from '../qaAutomation/reviewerCsat.js';
+import { adminCsatFields, reviewerCsatFields } from '../qaAutomation/reviewerCsat.js';
 import { aiReviewShape } from '../aiEvaluation/review.js';
 import { pipeline } from 'node:stream/promises';
 import { types as nodeTypes } from 'node:util';
@@ -251,7 +251,7 @@ export function adminSourceDto(value) {
             : 'unavailable',
         assignment_status: hasTask ? rawAssignmentStatus.data : 'unassigned',
         task_id: hasTask ? rawTaskId.data : null,
-        ...(hasTask && source.selectedByCsat === true && { selected_by_csat: true }),
+        ...adminCsatFields(hasTask && source.selectedByCsat === true ? 1 : 0, source.csatSignal),
         task_version: hasTask ? rawTaskVersion.data : null,
         first_seen_at: source.firstSeenAt,
         last_seen_at: source.lastSeenAt,
@@ -306,7 +306,7 @@ export function reviewerTaskDto(value) {
     const talk = record(task.talk);
     return {
         task_id: task.taskId ?? task.id,
-        ...reviewerCsatFields(task.csatRating),
+        ...reviewerCsatFields(task.csatRating, task.csatSignal, task.csatFeedback),
         status: task.status,
         version: task.version,
         assigned_at_utc: task.assignedAtUtc,

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -372,7 +373,7 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
                 and snap.stat().st_mode & 0o040, 'CSAT snapshot unavailable to the reader group')
         return src
 
-    def connect(self, image_id, enable):
+    def connect(self, image_id, enable, *, reader_check=None):
         src = self.source()
         installed = field(self.api, 'Image') == image_id
         require(installed or not enable, 'Install the Quality release first')
@@ -386,6 +387,9 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
                         '--mount', f'type=bind,src={src},dst=/source,readonly',
                         '--mount', f'type=bind,src={temp},dst=/output',
                         self.image, *PROJECTOR, '--once', context='CSAT read-only check', diagnostic=True)
+            if reader_check:
+                reader_check(check)
+                return src
             print('CSAT snapshot', check, flush=True)
             require(json.loads(check)['state'] == 'ready', 'Check CSAT source freshness')
             if not installed:
@@ -399,22 +403,34 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
         if not enable:
             return
         require(container(PROJECT, 'api') == self.api, 'Quality changed during CSAT preview')
+        output, env, command = self.reader_config(src)
+        run(*command, 'up', '-d', '--pull', 'never', '--no-build', '--wait', '--wait-timeout', '100',
+            'feed', env=env, context='CSAT reader')
+        self.check_reader(container(PROJECT + '-csat-feed', 'feed'), src, output)
+        status = run('exec', self.api, *CHECK, '--import-only', diagnostic=True,
+                     context='CSAT reader running but initial import')
+        print('Quality read check', status)
+
+    def reader_config(self, src):
         output = private_dir(self.storage / 'csat-feed', self.user)
         env = {'QUALITY_FEED_USER': self.user, 'QUALITY_FEED_SOURCE': str(src),
                'QUALITY_FEED_OUTPUT': str(output), 'QUALITY_FEED_IMAGE': self.image}
         command = ['compose', '--project-name', PROJECT + '-csat-feed',
                    '--env-file', '/dev/null', '--file', str(CONFIG / 'quality-csat.yaml')]
-        run(*command, 'up', '-d', '--pull', 'never', '--no-build', '--wait', '--wait-timeout', '100',
-            'feed', env=env, context='CSAT reader')
-        feed = container(PROJECT + '-csat-feed', 'feed')
+        return output, env, command
+
+    def check_reader(self, feed, src, output):
         mounts = field(feed, 'Mounts')
         require(len(mounts) == 2 and mount_for(mounts, '/source', False) == src and
                 mount_for(mounts, '/output', True) == output and
+                field(feed, 'Config.User') == self.user and field(feed, 'HostConfig.ReadonlyRootfs') and
                 field(feed, 'HostConfig.NetworkMode') == 'none', 'Invalid feed isolation')
-        # Execute from the real API UID, using its existing storage mount. No QA jobs are run.
-        status = run('exec', self.api, *CHECK, '--import-only', diagnostic=True,
-                     context='CSAT reader running but initial import')
-        print('Quality read check', status)
+
+    def upgrade_reader(self, image_id):
+        helper = ROOT / 'scripts/quality-csat-update.py'
+        require(helper.resolve() == helper and helper.is_file(), 'Missing CSAT update helper')
+        upgrade = runpy.run_path(str(helper))['upgrade']
+        upgrade(self, image_id, run=run, field=field, container=container, project=PROJECT, projector=PROJECTOR)
 
     def launch_csat(self, image_id):
         require(container(PROJECT, 'api') == self.api and field(self.api, 'Image') == image_id,
@@ -455,6 +471,8 @@ def main():
         return deployment.status()
     if args.action in ('update', 'update-csat'):
         image_id = deployment.release_image(True)
+        if args.action == 'update-csat':
+            deployment.upgrade_reader(image_id)
         deployment.install_api(image_id)
         if args.action == 'update-csat':
             return deployment.launch_csat(image_id)

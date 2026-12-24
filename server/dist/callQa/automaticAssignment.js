@@ -141,7 +141,7 @@ export function assignAutomaticCallQaTask(input) {
         .optional()
         .safeParse(values.sample === undefined
         ? undefined
-        : captureRuntimeInput(values.sample, ['agentId', 'reviewDate', 'contactDate', 'kind'], ['requestId', 'rating'], invalid));
+        : captureRuntimeInput(values.sample, ['agentId', 'reviewDate', 'contactDate', 'kind'], ['requestId', 'rating', 'round'], invalid));
     if (!parsed.success)
         return invalid();
     const sample = parsed.data;

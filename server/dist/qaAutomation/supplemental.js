@@ -12,6 +12,7 @@ import { bakuMonthBounds } from './types.js';
 import { balanceDates, FIRST_CSAT_REVIEW, RECOVERY_MONTH } from './samplingPolicy.js';
 import { budgetFor, launchState, recordSample, sampleAllowed, sampleReason, workDates, } from './sampleLog.js';
 import { candidates, workloadByDate, } from './sampleCandidates.js';
+import { eligibleRound, forRound, priorityPlan, roundCapacity, shuffleRated, } from './csatPriority.js';
 const CHUNK = 64;
 const done = { done: true, assigned: 0 };
 function stage({ reviewDate, phase }) {
@@ -49,6 +50,12 @@ function subjectsFor(input, kind) {
         else {
             const budget = budgetFor(db, q, reviewDate, now, input.phase === 'launch');
             remaining = budget[kind];
+            if (remaining > 0 && input.round) {
+                // A full lower tier must not release ordinary Mixed work before
+                // the other channel has finished checking the previous tier.
+                mixed ||= q.channel === 'mixed';
+                remaining = Math.min(remaining, roundCapacity(db, q.agentId, q.month, budget.csatTarget, input.round, budget.futurePlaces));
+            }
             split = budget.split;
         }
         if (remaining <= 0)
@@ -77,7 +84,9 @@ async function assign(input, kind, candidate) {
     const { db, reviewDate, clock, signal } = input;
     const { agentId, contactDate, requestId, rating } = candidate;
     const base = { agentId, contactDate, reviewDate };
-    const sample = kind === 'csat' ? { ...base, kind, requestId: requestId, rating: rating } : { ...base, kind };
+    const sample = kind === 'csat'
+        ? { ...base, kind, requestId: requestId, rating: rating, round: input.round }
+        : { ...base, kind };
     signal.throwIfAborted();
     if (input.channel === 'call') {
         if (!input.prepareCall)
@@ -143,9 +152,62 @@ function checkpoint(input, kind, subject, total, excluded, reason) {
       reason=excluded.reason,updated_at=excluded.updated_at`)
         .run(input.reviewDate, input.channel, subject.agentId, kind, total, excluded, subject.remaining, subject.remaining ? reason : null, input.clock().getTime());
 }
-/** Each delivery tries rated contacts first. Supplemental work is checkpointed
- * separately so a later retry never edits an already served delivery. */
+const passKey = (launch, round) => (launch ? 'csat_launch' : 'csat') + (round && round !== 'spare' ? '_' + round : '');
+/** Mixed workers must both try the previous tier before either can take a
+ * lower one. A failed or disabled peer never blocks a healthy source forever. */
+function pendingTier(input) {
+    if (!input.previous)
+        return false;
+    const { db, reviewDate, channel, clock, phase } = input;
+    const other = channel === 'chat' ? 'call' : 'chat';
+    if (other === 'call' && !readCallQaPolicy(db).enabled)
+        return false;
+    const launch = phase === 'launch';
+    const pass = passKey(launch, input.previous);
+    if (db
+        .prepare('SELECT 1 FROM qa_sample_passes WHERE review_date=? AND channel=? AND kind IN (?,?)')
+        .get(reviewDate, other, pass, passKey(launch)))
+        return false;
+    if (launch)
+        return (input.coordinateLaunch && launchState(db, other, reviewDate, clock().getTime()) === 'ready');
+    return waitingForOtherChannel(input);
+}
 export async function runSupplemental(input) {
+    const kind = stage(input);
+    if (kind !== 'csat' || !getAutomationEnabled(input.db))
+        return runPass(input);
+    const { db, reviewDate, channel } = input;
+    const launch = input.phase === 'launch';
+    if (launch
+        ? launchState(db, channel, reviewDate, input.clock().getTime()) !== 'ready'
+        : readDelivery(db, reviewDate, channel)?.status === 'delivered')
+        return done;
+    if (db
+        .prepare("SELECT 1 FROM qa_sample_passes WHERE review_date=? AND channel=? AND kind='csat'")
+        .get(reviewDate, channel))
+        return done;
+    const { index, rounds } = priorityPlan(db, reviewDate.slice(0, 7));
+    if (!rounds.length)
+        return runPass(input);
+    let assigned = 0;
+    let previous;
+    for (const round of rounds) {
+        const result = await runPass({
+            ...input,
+            round,
+            previous,
+            accepts: (id) => forRound(index, round, id),
+        });
+        assigned += result.assigned;
+        if (!result.done || result.problem)
+            return { ...result, assigned };
+        previous = round;
+    }
+    return { done: true, assigned };
+}
+/** Supplemental work is checkpointed separately. Retrying a tier never
+ * reopens a delivery or spends the same scheduled place twice. */
+async function runPass(input) {
     const { db, reviewDate, channel, signal, clock } = input;
     const kind = stage(input);
     if (!kind || !getAutomationEnabled(db))
@@ -161,19 +223,23 @@ export async function runSupplemental(input) {
     else if (readDelivery(db, reviewDate, channel)?.status === 'delivered')
         return done;
     const key = [reviewDate, channel, kind];
+    const singleDraw = input.round === 'standard' && !input.previous;
+    const checkpointKind = kind === 'csat' ? passKey(launch, singleDraw ? undefined : input.round) : kind;
     if (db
         .prepare('SELECT 1 FROM qa_sample_passes WHERE review_date=? AND channel=? AND kind=?')
-        .get(...key))
+        .get(reviewDate, channel, checkpointKind))
         return done;
     const finish = (assigned) => {
         if (interrupted())
             return { done: true, assigned, problem: 'interrupted' };
-        db.prepare('INSERT OR IGNORE INTO qa_sample_passes VALUES(?,?,?,?)').run(reviewDate, channel, launch ? 'csat_launch' : kind, clock().getTime());
+        db.prepare('INSERT OR IGNORE INTO qa_sample_passes VALUES(?,?,?,?)').run(reviewDate, channel, checkpointKind, clock().getTime());
         return { done: true, assigned };
     };
     if (!launch && channel === 'call' && !readCallQaPolicy(db).enabled)
         return finish(0);
     const { subjects, mixed } = subjectsFor(input, kind);
+    if (mixed && pendingTier(input))
+        return { done: false, assigned: 0, busy: true };
     if (!subjects.length)
         return kind === 'recovery' ? done : finish(0);
     if (kind === 'fill' && mixed && waitingForOtherChannel(input))
@@ -181,7 +247,9 @@ export async function runSupplemental(input) {
     signal.throwIfAborted();
     let pool;
     try {
-        pool = await candidates(input, kind, subjects);
+        pool = await candidates(input, kind, subjects, input.accepts);
+        if (kind === 'csat')
+            shuffleRated(pool.list);
     }
     catch (error) {
         signal.throwIfAborted();
@@ -268,6 +336,14 @@ export async function runSupplemental(input) {
             }
             if (interrupted())
                 return { done: true, assigned, problem: 'interrupted' };
+            // A dictionary edit during an external fetch can move this request
+            // to a later tier. It is still eligible for re-evaluation there.
+            if (input.round &&
+                candidate.requestId &&
+                !eligibleRound(db, candidate.requestId, input.round)) {
+                excluded++;
+                continue;
+            }
             if (launch && (reason === 'source_unavailable' || reason === 'recording_unavailable')) {
                 temporary = reason;
                 excluded++;

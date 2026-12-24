@@ -94,6 +94,8 @@ function taskView(row) {
     return {
         taskId: row.task_id,
         ...(row.csat_rating != null && { csatRating: row.csat_rating }),
+        ...(row.csat_signal && { csatSignal: row.csat_signal }),
+        ...(row.csat_feedback && { csatFeedback: row.csat_feedback }),
         status: row.task_status,
         version: row.task_version,
         scorecardKind: row.scorecard_kind === 'telesales' ? 'telesales' : 'm10',
@@ -190,7 +192,7 @@ export function getReviewerCallQaTask(db, input) {
     const taskId = requireIdentifier(values.taskId, invalidInput);
     const reviewerUserId = requireIdentifier(values.reviewerUserId, invalidInput);
     const row = database
-        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS},${reviewerCsatSql(database, 'call')} ${VIEW_JOINS}
+        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS},${reviewerCsatSql(database, 'call', true)} ${VIEW_JOINS}
        WHERE tasks.id = ? AND tasks.reviewer_user_id = ? AND reviewers.id = ?
          AND reviewers.role = 'reviewer' AND reviewers.active = 1
          AND reviewers.must_change_password = 0`)
