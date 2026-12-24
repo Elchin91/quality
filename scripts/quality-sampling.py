@@ -283,14 +283,12 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
             require(answer.strip() == 'APPLY', 'Cancelled. No change to Quality or CSAT.')
         return self.apply(image_id, payload, plan['fingerprint'])
 
-    def apply(self, image_id, payload, confirm):
-        require(re.fullmatch('[a-f0-9]{64}', confirm), 'Use the fingerprint from preview')
-        plan = self.preview(payload)
-        require(plan['fingerprint'] == confirm, 'State changed. Run preview again')
+    def install_api(self, image_id, *, recovery_exists=False):
+        """Switch just the Quality API. A code update needs no private roster or recovery writes."""
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
         current = field(self.api, 'Image')
         if current != image_id:
-            require(not plan['existing'], 'Recovery already active under another release')
+            require(not recovery_exists, 'Recovery already active under another release')
             command = self.compose()
             self.save_backup(stamp)
             saved = 'quality-sampling:previous-' + stamp.lower()
@@ -307,6 +305,13 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
                 print('Health check failed. Restoring the previous API image.', file=sys.stderr)
                 run(*command, *up, env={'QUALITY_SAMPLING_IMAGE': saved}, context='Restore previous API')
                 raise error
+        return stamp
+
+    def apply(self, image_id, payload, confirm):
+        require(re.fullmatch('[a-f0-9]{64}', confirm), 'Use the fingerprint from preview')
+        plan = self.preview(payload)
+        require(plan['fingerprint'] == confirm, 'State changed. Run preview again')
+        stamp = self.install_api(image_id, recovery_exists=plan['existing'])
         backup = STORAGE + '/data/before-december-' + stamp + '.db'
         result = json.loads(run('exec', '-i', self.api, *CLI, '--apply', '--confirm', confirm,
                                 '--backup', backup, data=payload, context='December recovery'))
@@ -390,7 +395,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='action', required=True)
-    for name in ('preview', 'apply', 'deploy', 'csat-check', 'csat-on', 'status'):
+    for name in ('preview', 'apply', 'deploy', 'update', 'csat-check', 'csat-on', 'status'):
         part = sub.add_parser(name)
         if name in ('preview', 'apply', 'deploy'):
             part.add_argument('private_file', type=Path)
@@ -399,6 +404,9 @@ def main():
     args = parser.parse_args()
     deployment = Deployment()
     if args.action == 'status':
+        return deployment.status()
+    if args.action == 'update':
+        deployment.install_api(deployment.release_image(True))
         return deployment.status()
     if args.action in ('csat-check', 'csat-on'):
         return deployment.connect(deployment.release_image(False), args.action == 'csat-on')

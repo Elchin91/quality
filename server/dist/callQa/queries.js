@@ -1,4 +1,4 @@
-import { reviewerCsatSql } from '../qaAutomation/reviewerCsat.js';
+import { adminCsatSql, reviewerCsatSql } from '../qaAutomation/reviewerCsat.js';
 import { captureRuntimeInput, requireDatabase, requireIdentifier } from './runtimeInput.js';
 import { CallQaServiceError } from './service.js';
 const TASK_STATUSES = new Set([
@@ -125,6 +125,7 @@ function taskView(row) {
 function adminTaskView(row) {
     return {
         ...taskView(row),
+        ...(row.selected_by_csat === 1 && { selectedByCsat: true }),
         sourceRecordId: row.source_record_id,
         assignmentReason: safeText(row.assignment_reason, 1_000),
         reviewer: { id: row.reviewer_user_id, displayName: safeLabel(row.reviewer_name) },
@@ -216,7 +217,7 @@ export function listAdminCallQaTasks(db, query) {
         .prepare(`SELECT COUNT(*) AS count ${VIEW_JOINS} ${adminJoin} ${filtered}`)
         .get(...parameters);
     const rows = database
-        .prepare(`SELECT ${ADMIN_VIEW_COLUMNS} ${VIEW_JOINS} ${adminJoin} ${filtered}
+        .prepare(`SELECT ${ADMIN_VIEW_COLUMNS},${adminCsatSql(database, 'call')} ${VIEW_JOINS} ${adminJoin} ${filtered}
        ORDER BY tasks.assigned_at_utc DESC,tasks.id ASC LIMIT ? OFFSET ?`)
         .all(...parameters, pageSize, (page - 1) * pageSize);
     return {
@@ -232,7 +233,7 @@ export function getAdminCallQaTask(db, input) {
     const taskId = requireIdentifier(values.taskId, invalidInput);
     const actorUserId = requireIdentifier(values.actorUserId, invalidInput);
     const row = database
-        .prepare(`SELECT ${ADMIN_VIEW_COLUMNS} ${VIEW_JOINS}
+        .prepare(`SELECT ${ADMIN_VIEW_COLUMNS},${adminCsatSql(database, 'call')} ${VIEW_JOINS}
        JOIN users admins ON admins.id = ? AND admins.role = 'admin'
          AND admins.active = 1 AND admins.must_change_password = 0
        WHERE tasks.id = ?`)

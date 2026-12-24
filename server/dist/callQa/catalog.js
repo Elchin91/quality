@@ -1,5 +1,6 @@
 import { tableOrderBy } from '../qaTableOrdering.js';
 import { callCatalogColumns } from '../qaAdminTableOrders.js';
+import { adminCsatSql } from '../qaAutomation/reviewerCsat.js';
 import { storedEndedBy } from './queries.js';
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
 // eslint-disable-next-line no-control-regex -- rejects C0/DEL in SQL filter values
@@ -114,6 +115,7 @@ export function listCallCatalog(db, query) {
               records.eligibility_status,records.eligibility_reason,
               records.first_seen_at,records.last_seen_at,tasks.id AS task_id,
               tasks.status AS task_status,tasks.version AS task_version,
+              ${adminCsatSql(db, 'call')},
               confirmed_mapping.agent_id AS mapped_agent_id,
               confirmed_mapping.agent_name AS mapped_agent_name
        ${join}
@@ -172,6 +174,7 @@ export function listCallCatalog(db, query) {
                     : 'unverified_source_metadata',
                 assignmentStatus: taskIsCoherent ? row.task_status : 'unassigned',
                 taskId: taskIsCoherent ? row.task_id : null,
+                ...(taskIsCoherent && row.selected_by_csat === 1 && { selectedByCsat: true }),
                 taskVersion: taskIsCoherent ? row.task_version : null,
                 firstSeenAt: row.first_seen_at,
                 lastSeenAt: row.last_seen_at,

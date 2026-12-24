@@ -251,6 +251,7 @@ export function adminSourceDto(value) {
             : 'unavailable',
         assignment_status: hasTask ? rawAssignmentStatus.data : 'unassigned',
         task_id: hasTask ? rawTaskId.data : null,
+        ...(hasTask && source.selectedByCsat === true && { selected_by_csat: true }),
         task_version: hasTask ? rawTaskVersion.data : null,
         first_seen_at: source.firstSeenAt,
         last_seen_at: source.lastSeenAt,
