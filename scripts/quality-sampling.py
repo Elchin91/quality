@@ -23,6 +23,7 @@ PACKAGE = ROOT / 'quality-image.tar.gz'
 CLI = ['node', 'server/dist/qaAutomation/decemberCli.js', '--db', DATABASE, '--input', '-']
 PROJECTOR = ['node', 'server/dist/qaAutomation/csatProjection.js']
 CHECK = ['node', 'server/dist/qaAutomation/csatCheckCli.js', '--db', DATABASE]
+LAUNCH = ['node', 'server/dist/qaAutomation/csatLaunchCli.js', '--apply']
 READ_ONLY = ['--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true']
 PROJECT = os.getenv('QUALITY_COMPOSE_PROJECT', 'quality')
 CSAT = os.getenv('CSAT_COMPOSE_PROJECT', 'csat')
@@ -70,6 +71,44 @@ def run(*args, data=None, env=None, context='Docker', allow_error=False, diagnos
         code = lines[-1] if lines and re.fullmatch('[a-z0-9_]{3,96}', lines[-1]) else ''
         raise SystemExit(f'{context} failed. {code}'.rstrip())
     return result.stdout.decode().strip()
+
+
+def show_csat_result(raw):
+    """Only print validated counts and known state labels, never connector output."""
+    rows = [line[12:] for line in raw.splitlines() if line.startswith('CSAT_RESULT ')]
+    require(len(rows) == 1, 'Missing CSAT result. Check status before retrying update-csat.')
+    try:
+        result = json.loads(rows[0])
+        require(isinstance(result, dict), 'Unexpected CSAT result')
+        day = datetime.date.fromisoformat(result['reviewDate']).isoformat()
+    except (KeyError, TypeError, ValueError):
+        raise SystemExit('Invalid CSAT result')
+    success = {'complete': 'готово', 'already_processed': 'уже обработано',
+               'outside_window': 'разовый запуск вне периода, действует обычный график'}
+    problems = {
+        'daily_pending': 'утренняя выдача ещё не завершена',
+        'feed_not_ready': 'нет свежих данных CSAT',
+        'roster_not_ready': 'нет актуального декабрьского графика',
+        'automation_disabled': 'автораспределение выключено',
+        'source_unavailable': 'недоступен источник обращений',
+        'reviewer_unavailable': 'нет доступного оценщика',
+        'recording_unavailable': 'не удалось получить запись звонка',
+        'calls_disabled': 'проверки звонков отключены',
+        'interrupted': 'выдача прервана',
+    }
+    failed = False
+    print('Quality работает. Отбор CSAT за период до', day, 'включительно.')
+    for channel, label in (('chat', 'Чаты'), ('call', 'Звонки')):
+        row = result.get(channel)
+        require(isinstance(row, dict), 'Missing CSAT channel')
+        state, count = row.get('state'), row.get('assigned')
+        require(type(count) is int and count >= 0 and isinstance(state, str) and
+                (state in success or state in problems), 'Invalid CSAT channel result')
+        message = success[state] if state in success else f'{problems[state]} ({state})'
+        print(f'{label} · новых заданий {count} · {message}')
+        failed |= state in problems
+    require(not failed, 'Проверьте указанный статус и повторите update-csat. Выданные задания сохранены.')
+    print('Следующая автоматическая выдача запланирована на 09:00 по Баку.')
 
 
 def read_private(path):
@@ -170,7 +209,7 @@ def build_context(root, manifest, base):
             require(hashlib.sha256(data).hexdigest() == digest, 'Release file checksum mismatch')
             seen.add(name)
             add(name, data)
-        require({'dist/index.html', 'server/dist/index.js', CLI[1], CHECK[1], PROJECTOR[1]} <= seen,
+        require({'dist/index.html', 'server/dist/index.js', CLI[1], CHECK[1], PROJECTOR[1], LAUNCH[1]} <= seen,
                 'Incomplete release manifest')
     return output.getvalue()
 
@@ -377,6 +416,15 @@ try { await backupVerified(db,process.argv[2]); } finally { db.close(); }"""
                      context='CSAT reader running but initial import')
         print('Quality read check', status)
 
+    def launch_csat(self, image_id):
+        require(container(PROJECT, 'api') == self.api and field(self.api, 'Image') == image_id,
+                'Quality changed after installation, stopping CSAT launch')
+        env = dict(v.split('=', 1) for v in field(self.api, 'Config.Env') if '=' in v)
+        verify_feed_environment(env)
+        require(env.get('DATA_DIR') == STORAGE + '/data', 'Unexpected Quality data directory')
+        print('Проверяю CSAT и распределяю подходящие обращения. Обычные задания сохраняются.', flush=True)
+        show_csat_result(run('exec', self.api, *LAUNCH, context='CSAT launch (retry update-csat)'))
+
     def status(self):
         script = """import Database from './server/node_modules/better-sqlite3/lib/index.js';
 import {csatStatus} from './server/dist/qaAutomation/csatFeed.js';
@@ -395,7 +443,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='action', required=True)
-    for name in ('preview', 'apply', 'deploy', 'update', 'csat-check', 'csat-on', 'status'):
+    for name in ('preview', 'apply', 'deploy', 'update', 'update-csat', 'csat-check', 'csat-on', 'status'):
         part = sub.add_parser(name)
         if name in ('preview', 'apply', 'deploy'):
             part.add_argument('private_file', type=Path)
@@ -405,8 +453,11 @@ def main():
     deployment = Deployment()
     if args.action == 'status':
         return deployment.status()
-    if args.action == 'update':
-        deployment.install_api(deployment.release_image(True))
+    if args.action in ('update', 'update-csat'):
+        image_id = deployment.release_image(True)
+        deployment.install_api(image_id)
+        if args.action == 'update-csat':
+            return deployment.launch_csat(image_id)
         return deployment.status()
     if args.action in ('csat-check', 'csat-on'):
         return deployment.connect(deployment.release_image(False), args.action == 'csat-on')

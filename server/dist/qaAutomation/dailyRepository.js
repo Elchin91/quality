@@ -99,6 +99,10 @@ export function recordDeliveryItem(db, date, channel, source, task) {
         return;
     if (!db.inTransaction)
         throw new Error('delivery checkpoint requires transaction');
+    // A catch-up task has its own atomic selection log. Never append to, or
+    // recompute the count of, a morning already handed to reviewers.
+    if (readDelivery(db, date, channel)?.status === 'delivered')
+        return;
     db.prepare(`INSERT INTO qa_daily_delivery_items(review_date,channel,source_id,task_id,outcome)
     VALUES (?,?,?,?,?)
     ON CONFLICT(review_date,channel,source_id) DO UPDATE SET task_id=excluded.task_id,outcome='assigned'
@@ -109,15 +113,15 @@ export function recordDeliveryItem(db, date, channel, source, task) {
     db.prepare(`UPDATE qa_daily_deliveries SET assigned_count=(SELECT COUNT(*) FROM qa_daily_delivery_items
     WHERE review_date=? AND channel=? AND outcome='assigned') WHERE review_date=? AND channel=?`).run(date, channel, date, channel);
 }
-export function deliveryItemExists(db, date, channel, source, allowSkipped = false) {
+export function deliveryItemExists(db, date, channel, source, allowSkippedDuring) {
     return Boolean(date &&
         db
             .prepare(`SELECT 1 FROM qa_daily_delivery_items i
     WHERE review_date=? AND channel=? AND source_id=?
-      AND NOT (? AND i.outcome='skipped' AND i.task_id IS NULL AND EXISTS(
+      AND NOT (i.outcome='skipped' AND i.task_id IS NULL AND EXISTS(
         SELECT 1 FROM qa_daily_deliveries d WHERE d.review_date=i.review_date
-        AND d.channel=i.channel AND d.status='assigning'))`)
-            .get(date, channel, source, Number(allowSkipped)));
+        AND d.channel=i.channel AND d.status=?))`)
+            .get(date, channel, source, allowSkippedDuring ?? null));
 }
 /** Reconciliation never allocates work; only unfinished source deliveries can enqueue jobs. */
 export function reconcileDailyDeliveries(db, now) {

@@ -1,13 +1,14 @@
 import { bakuReviewDay } from './reviewWindow.js';
 import { bakuMonthBounds } from './types.js';
-export const FIRST_CSAT_MONTH = '2027-01';
+// The 24 December delivery covers completed contacts through the 23rd in Baku.
+export const FIRST_CSAT_REVIEW = '2026-12-23';
 export const RECOVERY_MONTH = '2026-12';
 /** The two channels spend one budget. A late score can fill an unused place
  * from an earlier shift until the final delivery for the contact month. */
 export function sampleBudget(input) {
     const { reviewDate, target, due, used, rated } = input;
     const month = reviewDate.slice(0, 7);
-    const eligible = month >= FIRST_CSAT_MONTH && !input.group;
+    const eligible = reviewDate >= FIRST_CSAT_REVIEW && !input.group;
     const closing = eligible && bakuReviewDay(reviewDate).end === bakuMonthBounds(month).end;
     const csatTarget = eligible ? Math.round(target * 0.4) : 0;
     const room = Math.max(0, Math.min(due, target) - used);

@@ -1,10 +1,12 @@
 import { z } from 'zod';
-import { getAutomationEnabled } from './repository.js';
+import { getAutomationEnabled, readRosterSnapshot, rosterIsFresh } from './repository.js';
 import { quotaFor } from './quota.js';
-import { recoveryAllowance, reservedRecovery } from './recovery.js';
-import { sampleBudget, FIRST_CSAT_MONTH, RECOVERY_MONTH } from './samplingPolicy.js';
+import { recoveryAllowance, recoveryWindow } from './recovery.js';
+import { sampleBudget, FIRST_CSAT_REVIEW, RECOVERY_MONTH } from './samplingPolicy.js';
 import { activeSamples, sampleCounts, workDates } from './sampleQueries.js';
 import { previousBakuDay } from './reviewWindow.js';
+import { readDelivery } from './dailyRepository.js';
+import { csatStatus } from './csatFeed.js';
 export { sampleCounts, workDates } from './sampleQueries.js';
 const fields = {
     agentId: z.string().min(1).max(200),
@@ -30,29 +32,80 @@ export function sampleReason(sample) {
         return 'December 2026 · missed review';
     return 'Month-end · regular review';
 }
-export function budgetFor(db, q, reviewDate) {
-    const rated = q.agentId && q.month >= FIRST_CSAT_MONTH ? sampleCounts(db, q.agentId, q.month).csat : 0;
-    return sampleBudget({
+/** Only the most recently scheduled morning is eligible for the one-time launch. */
+export function launchDay(now) {
+    return previousBakuDay(now - 9 * 3600000).date;
+}
+export function launchState(db, channel, day, now) {
+    if (day < FIRST_CSAT_REVIEW || day >= RECOVERY_MONTH + '-31' || day !== launchDay(now))
+        return 'outside_window';
+    if (!getAutomationEnabled(db))
+        return 'automation_disabled';
+    if (db
+        .prepare(`SELECT 1 FROM qa_sample_passes WHERE channel=? AND
+        (kind='csat_launch' OR (kind='csat' AND review_date=?)) LIMIT 1`)
+        .get(channel, day))
+        return 'already_processed';
+    if (readDelivery(db, day, channel)?.status !== 'delivered' ||
+        db.prepare('SELECT 1 FROM qa_daily_mornings WHERE completed_at IS NULL LIMIT 1').get())
+        return 'daily_pending';
+    if (csatStatus(db, now).state !== 'ready')
+        return 'feed_not_ready';
+    const snapshot = readRosterSnapshot(db, RECOVERY_MONTH);
+    if (!snapshot || !rosterIsFresh(snapshot, now))
+        return 'roster_not_ready';
+    return 'ready';
+}
+export function budgetFor(db, q, reviewDate, now, launch = false) {
+    const rated = q.agentId && reviewDate >= FIRST_CSAT_REVIEW ? sampleCounts(db, q.agentId, q.month).csat : 0;
+    const used = q.completed + q.open;
+    const recovery = q.month === RECOVERY_MONTH && q.agentId && !q.group
+        ? recoveryWindow(db, q.agentId, reviewDate, now)
+        : undefined;
+    // An on-pace operator may take one future place at launch, across both
+    // channels. Someone catching up to today's target must stop at that target.
+    const advance = launch &&
+        q.agentId &&
+        !q.group &&
+        !recovery?.missing &&
+        used === q.due &&
+        q.due < q.target &&
+        q.begunShifts < q.totalShifts &&
+        !db
+            .prepare("SELECT 1 FROM qa_sample_log WHERE agent_id=? AND review_date=? AND kind='csat' LIMIT 1")
+            .get(q.agentId, reviewDate)
+        ? 1
+        : 0;
+    const budget = sampleBudget({
         target: q.target,
-        due: q.due,
-        used: q.completed + q.open,
+        due: q.due + advance,
+        used,
         rated,
         reviewDate,
         group: q.group,
     });
+    if (!recovery || (!recovery.missing && !recovery.issue))
+        return { ...budget, split: undefined };
+    const room = recovery.issue
+        ? 0
+        : Math.max(0, Math.min(q.target, q.due) - used - recovery.missing);
+    const split = { through: recovery.through, earlier: recovery.remaining, later: room };
+    return {
+        ...budget,
+        split,
+        csat: Math.min(budget.csat, split.earlier + split.later),
+        // A recovering operator's last scheduled shift cannot be deferred to a
+        // nonexistent later one. The separate recovery queue still tries CSAT first.
+        ordinary: q.begunShifts === q.totalShifts ? room : Math.min(room, budget.ordinary),
+    };
 }
 export function ordinaryRemaining(db, q, reviewDate, now = Date.now()) {
     if (!q.allowed)
         return 0;
-    if (q.month === RECOVERY_MONTH && !q.group && q.agentId) {
-        const reserve = reservedRecovery(db, q.agentId, reviewDate ?? previousBakuDay(now).date, now);
-        if (reserve > 0)
-            return Math.max(0, Math.min(q.remaining, q.due - q.completed - q.open - reserve));
-    }
-    if (q.month < FIRST_CSAT_MONTH || q.group)
+    const day = reviewDate ?? previousBakuDay(now).date;
+    if (day < FIRST_CSAT_REVIEW || q.group)
         return q.remaining;
-    // Unspecified date is used by older workers. The ordinary reserve only depends on the month.
-    return Math.min(q.remaining, budgetFor(db, q, reviewDate ?? q.month + '-01').ordinary);
+    return Math.min(q.remaining, budgetFor(db, q, day, now).ordinary);
 }
 export function sampleAllowed(db, channel, sample, evidence) {
     if (!db.inTransaction ||
@@ -68,11 +121,19 @@ export function sampleAllowed(db, channel, sample, evidence) {
         !['ready', 'not_due'].includes(q.reason) ||
         !workDates(db, q, sample.reviewDate, evidence.createdAt).has(sample.contactDate))
         return false;
+    const launch = readDelivery(db, sample.reviewDate, channel)?.status === 'delivered';
+    if (launch &&
+        (sample.kind !== 'csat' ||
+            launchState(db, channel, sample.reviewDate, evidence.createdAt) !== 'ready'))
+        return false;
     if (sample.kind === 'recovery')
         return recoveryAllowance(db, sample.agentId, sample.reviewDate, evidence.createdAt) > 0;
-    const budget = budgetFor(db, q, sample.reviewDate);
+    const budget = budgetFor(db, q, sample.reviewDate, evidence.createdAt, launch);
     if (sample.kind === 'fill')
         return budget.fill > 0;
+    const { split } = budget;
+    if (split && (sample.contactDate <= split.through ? split.earlier : split.later) <= 0)
+        return false;
     if (channel === 'call' &&
         db
             .prepare("SELECT count(*) FROM call_source_records WHERE lower(source_ref)='calls-request:'||?")

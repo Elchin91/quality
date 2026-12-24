@@ -9,18 +9,19 @@ import { listRosterQuota } from './quota.js';
 import { startMorning } from './recovery.js';
 import { bakuReviewDay } from './reviewWindow.js';
 import { bakuMonthBounds } from './types.js';
-import { balanceDates, FIRST_CSAT_MONTH, RECOVERY_MONTH } from './samplingPolicy.js';
-import { budgetFor, recordSample, sampleAllowed, sampleReason, workDates, } from './sampleLog.js';
+import { balanceDates, FIRST_CSAT_REVIEW, RECOVERY_MONTH } from './samplingPolicy.js';
+import { budgetFor, launchState, recordSample, sampleAllowed, sampleReason, workDates, } from './sampleLog.js';
 import { candidates, workloadByDate, } from './sampleCandidates.js';
 const CHUNK = 64;
 const done = { done: true, assigned: 0 };
 function stage({ reviewDate, phase }) {
     const month = reviewDate.slice(0, 7);
-    if (phase === 'csat')
-        return month >= FIRST_CSAT_MONTH ? 'csat' : null;
+    if (phase !== 'after')
+        return reviewDate >= FIRST_CSAT_REVIEW ? 'csat' : null;
     if (month === RECOVERY_MONTH && reviewDate < '2026-12-31')
         return 'recovery';
-    return month >= FIRST_CSAT_MONTH && bakuReviewDay(reviewDate).end === bakuMonthBounds(month).end
+    return reviewDate >= FIRST_CSAT_REVIEW &&
+        bakuReviewDay(reviewDate).end === bakuMonthBounds(month).end
         ? 'fill'
         : null;
 }
@@ -29,7 +30,9 @@ function subjectsFor(input, kind) {
     const now = input.clock().getTime();
     const subjects = [];
     let mixed = false;
-    const recovery = kind === 'recovery' ? startMorning(db, reviewDate, now) : [];
+    const recovery = input.phase !== 'launch' && reviewDate.startsWith(RECOVERY_MONTH)
+        ? startMorning(db, reviewDate, now)
+        : [];
     if (kind === 'recovery' && !recovery.length)
         return { subjects, mixed };
     for (const q of listRosterQuota(db, now, reviewDate)) {
@@ -38,15 +41,22 @@ function subjectsFor(input, kind) {
             !['ready', 'not_due'].includes(q.reason) ||
             (q.channel !== channel && q.channel !== 'mixed'))
             continue;
-        const remaining = kind === 'recovery'
-            ? (recovery.find((x) => x.agentId === q.agentId)?.remaining ?? 0)
-            : budgetFor(db, q, reviewDate)[kind];
+        let remaining;
+        let split;
+        if (kind === 'recovery') {
+            remaining = recovery.find((x) => x.agentId === q.agentId)?.remaining ?? 0;
+        }
+        else {
+            const budget = budgetFor(db, q, reviewDate, now, input.phase === 'launch');
+            remaining = budget[kind];
+            split = budget.split;
+        }
         if (remaining <= 0)
             continue;
         const dates = workDates(db, q, reviewDate, now);
         if (!dates.size)
             continue;
-        subjects.push({ agentId: q.agentId, remaining, dates });
+        subjects.push({ agentId: q.agentId, remaining, dates, split });
         mixed ||= q.channel === 'mixed';
     }
     return { subjects, mixed };
@@ -140,7 +150,15 @@ export async function runSupplemental(input) {
     const kind = stage(input);
     if (!kind || !getAutomationEnabled(db))
         return done;
-    if (readDelivery(db, reviewDate, channel)?.status === 'delivered')
+    const launch = input.phase === 'launch';
+    const interrupted = () => launch &&
+        (launchState(db, channel, reviewDate, clock().getTime()) !== 'ready' ||
+            (channel === 'call' && !readCallQaPolicy(db).enabled));
+    if (launch) {
+        if (interrupted())
+            return done;
+    }
+    else if (readDelivery(db, reviewDate, channel)?.status === 'delivered')
         return done;
     const key = [reviewDate, channel, kind];
     if (db
@@ -148,10 +166,12 @@ export async function runSupplemental(input) {
         .get(...key))
         return done;
     const finish = (assigned) => {
-        db.prepare('INSERT OR IGNORE INTO qa_sample_passes VALUES(?,?,?,?)').run(...key, clock().getTime());
+        if (interrupted())
+            return { done: true, assigned, problem: 'interrupted' };
+        db.prepare('INSERT OR IGNORE INTO qa_sample_passes VALUES(?,?,?,?)').run(reviewDate, channel, launch ? 'csat_launch' : kind, clock().getTime());
         return { done: true, assigned };
     };
-    if (channel === 'call' && !readCallQaPolicy(db).enabled)
+    if (!launch && channel === 'call' && !readCallQaPolicy(db).enabled)
         return finish(0);
     const { subjects, mixed } = subjectsFor(input, kind);
     if (!subjects.length)
@@ -169,6 +189,8 @@ export async function runSupplemental(input) {
             throw error;
         for (const s of subjects)
             checkpoint(input, kind, s, 0, 0, 'source_unavailable');
+        if (launch)
+            return { ...done, problem: 'source_unavailable' };
         return finish(0);
     }
     const rejected = new Set(db
@@ -187,11 +209,16 @@ export async function runSupplemental(input) {
         perAgent.set(row.agentId, byDate);
     }
     let assigned = 0, attempts = 0;
+    let problem;
     for (const subject of subjects) {
+        let temporary;
         const poolForAgent = perAgent.get(subject.agentId) ?? new Map();
-        for (const date of poolForAgent.keys())
-            if (!subject.dates.has(date))
+        const split = subject.split;
+        for (const date of poolForAgent.keys()) {
+            if (!subject.dates.has(date) ||
+                (split && !(date <= split.through ? split.earlier : split.later)))
                 poolForAgent.delete(date);
+        }
         const total = [...poolForAgent.values()].reduce((sum, rows) => sum + rows.length, 0);
         const ordered = balanceDates(poolForAgent, workloadByDate(db, subject.agentId, reviewDate.slice(0, 7)), CHUNK + 1);
         let excluded = 0;
@@ -199,8 +226,15 @@ export async function runSupplemental(input) {
         for (const candidate of ordered) {
             if (!subject.remaining)
                 break;
+            const bucket = split && candidate.contactDate <= split.through ? 'earlier' : 'later';
+            if (split && !split[bucket])
+                continue;
             if (attempts >= CHUNK) {
-                checkpoint(input, kind, subject, total, excluded, 'in_progress');
+                checkpoint(input, kind, subject, total, excluded, temporary ?? 'in_progress');
+                // Temporary failures are deliberately not blacklisted. Do not start
+                // another batch that would just retry the same unavailable recordings.
+                if (temporary || problem)
+                    return { done: true, assigned, problem: temporary ?? problem };
                 return { done: false, assigned };
             }
             signal.throwIfAborted();
@@ -213,6 +247,8 @@ export async function runSupplemental(input) {
                 if (error instanceof CallQaServiceError || error instanceof ChatQaServiceError) {
                     if (error.code === 'reviewer_unavailable') {
                         checkpoint(input, kind, subject, total, excluded, 'reviewer_unavailable');
+                        if (launch)
+                            return { done: true, assigned, problem: 'reviewer_unavailable' };
                         return finish(assigned);
                     }
                     reason = error.code;
@@ -226,13 +262,26 @@ export async function runSupplemental(input) {
             if (!reason) {
                 assigned++;
                 subject.remaining--;
+                if (split)
+                    split[bucket]--;
+                continue;
+            }
+            if (interrupted())
+                return { done: true, assigned, problem: 'interrupted' };
+            if (launch && (reason === 'source_unavailable' || reason === 'recording_unavailable')) {
+                temporary = reason;
+                excluded++;
                 continue;
             }
             db.prepare('INSERT OR IGNORE INTO qa_sample_rejections VALUES(?,?,?,?,?)').run(...key, candidate.id, reason);
             excluded++;
         }
-        checkpoint(input, kind, subject, total, excluded, reason ?? 'no_candidates');
+        if (subject.remaining && temporary)
+            problem ??= temporary;
+        checkpoint(input, kind, subject, total, excluded, temporary ?? reason ?? 'no_candidates');
     }
+    if (problem)
+        return { done: true, assigned, problem };
     if (pool.retry && subjects.some((s) => s.remaining > 0))
         return { done: false, assigned };
     return finish(assigned);

@@ -157,7 +157,8 @@ export function createCallQaRuntime(options) {
             }),
         })
         : null;
-    cache?.start();
+    if (options.startCacheMaintenance !== false)
+        cache?.start();
     const configured = Boolean(source && state.normalizationProtection && recordingClient && recordingStore);
     const failedProbe = async () => {
         throw new Error('call qa dependency unavailable');

@@ -1,5 +1,5 @@
 import { recoveryStatus } from './recovery.js';
-import { FIRST_CSAT_MONTH, RECOVERY_MONTH, sampleBudget } from './samplingPolicy.js';
+import { FIRST_CSAT_REVIEW, RECOVERY_MONTH, sampleBudget } from './samplingPolicy.js';
 import { sampleCounts } from './sampleQueries.js';
 /** Operational projections contain no request IDs, survey text or leave dates. */
 export function selectionStatus(db, now, day, channel) {
@@ -13,7 +13,7 @@ export function selectionStatus(db, now, day, channel) {
         if (q.group || month < RECOVERY_MONTH)
             return;
         const scheduled = q.agentId ? recovery.get(q.agentId) : undefined;
-        if (!scheduled && month < FIRST_CSAT_MONTH)
+        if (!scheduled && day < FIRST_CSAT_REVIEW)
             return;
         const counts = q.agentId
             ? sampleCounts(db, q.agentId, month)
@@ -32,7 +32,7 @@ export function selectionStatus(db, now, day, channel) {
             ...counts,
             csatTarget,
             regular: Math.max(0, used - counts.csat),
-            ...(scheduled ? { missing: scheduled.missing } : {}),
+            ...(scheduled ? { missing: scheduled.missing, recovery: scheduled.recovered } : {}),
             issue: scheduled?.issue ?? issue,
             checkedOn: last?.review_date ?? null,
         };

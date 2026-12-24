@@ -162,8 +162,10 @@ export function assignAutomaticCallQaTask(input) {
             .transaction(() => {
             if (signal?.aborted)
                 fail('task_state_conflict');
-            const fallback = sample?.kind === 'fill' || sample?.kind === 'recovery';
-            if (deliveryItemExists(db, deliveryDate, 'call', sourceRecordId, fallback))
+            // Only the explicit CSAT launch can revisit a skipped, unassigned
+            // source after the morning has closed. sampleAllowed verifies it below.
+            const retry = sample ? (sample.kind === 'csat' ? 'delivered' : 'assigning') : undefined;
+            if (deliveryItemExists(db, deliveryDate, 'call', sourceRecordId, retry))
                 fail('duplicate_task');
             const source = eligibleSource(db, sourceRecordId);
             if (!db

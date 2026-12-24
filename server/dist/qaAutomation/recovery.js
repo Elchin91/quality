@@ -23,7 +23,30 @@ function recoveryQuota(db, agentId, now, through) {
     const chat = quotaFor(db, agentId, now, 'chat', through);
     return chat.channel === 'call' ? quotaFor(db, agentId, now, 'call', through) : chat;
 }
-function gap(db, entry, now) {
+// A rated request from a missed shift also restores one review. It remains a
+// single task with the CSAT reason, and can spend just one daily recovery slot.
+function restored(db, entry) {
+    const samples = activeSamples(db, entry.agentId, month);
+    const result = samples.filter((r) => r.kind === 'recovery');
+    const plans = db
+        .prepare('SELECT review_date,planned FROM qa_recovery_days WHERE agent_id=?')
+        .all(entry.agentId);
+    const slots = new Map(plans.map((p) => [p.review_date, p.planned]));
+    for (const r of result)
+        slots.set(r.review_date, (slots.get(r.review_date) ?? 0) - 1);
+    for (const r of samples) {
+        const available = slots.get(r.review_date) ?? 0;
+        if (available <= 0 ||
+            r.kind !== 'csat' ||
+            r.contact_date > entry.through ||
+            r.review_date <= entry.through)
+            continue;
+        slots.set(r.review_date, available - 1);
+        result.push(r);
+    }
+    return result;
+}
+function gap(db, entry, now, history = restored(db, entry)) {
     const { agentId, through } = entry;
     const q = recoveryQuota(db, agentId, now, through);
     const person = readRosterSnapshot(db, month)?.people.find((p) => p.key === q.personKey);
@@ -36,7 +59,6 @@ function gap(db, entry, now) {
         issue = q.reason === 'ready' ? 'roster_mismatch' : q.reason;
     if (!person?.leaveDates)
         issue = 'reload_roster';
-    const history = activeSamples(db, agentId, month).filter((r) => r.kind === 'recovery');
     const usedThrough = counts(db, agentId, month, through).used;
     const used = q.completed + q.open;
     // Work from later shifts can discharge the earlier deficit. Normal work
@@ -117,8 +139,9 @@ function remaining(db, entry, reviewDate, now) {
         .prepare('SELECT planned FROM qa_recovery_days WHERE agent_id=? AND review_date=?')
         .pluck()
         .get(entry.agentId, reviewDate) ?? 0);
-    const assigned = activeSamples(db, entry.agentId, month).filter((r) => r.kind === 'recovery' && r.review_date === reviewDate).length;
-    const current = gap(db, entry, now);
+    const history = restored(db, entry);
+    const assigned = history.filter((r) => r.review_date === reviewDate).length;
+    const current = gap(db, entry, now, history);
     return {
         ...current,
         planned,
@@ -132,14 +155,21 @@ export function recoveryAllowance(db, agentId, reviewDate, now) {
         ? remaining(db, entry, reviewDate, now).remaining
         : 0;
 }
-/** Keep ordinary assignments on the cumulative pace for new shifts, leaving
- * the older deficit to its own evenly distributed morning queue. */
-export function reservedRecovery(db, agentId, reviewDate, now) {
+/** The rollout can follow an already completed delivery on the cutoff itself.
+ * Its entire historical gap is still reserved until the first planned morning. */
+export function recoveryWindow(db, agentId, reviewDate, now) {
+    if (!reviewDate.startsWith(month + '-') || reviewDate >= month + '-31')
+        return;
     const entry = enrolments(db).find((row) => row.agentId === agentId);
-    if (!entry || reviewDate <= entry.through)
-        return 0;
-    const current = gap(db, entry, now);
-    return current.issue ? 0 : current.missing;
+    if (!entry)
+        return;
+    const current = remaining(db, entry, reviewDate, now);
+    return {
+        through: entry.through,
+        missing: current.missing,
+        issue: current.issue,
+        remaining: activeMorning(reviewDate, now) && reviewDate > entry.through ? current.remaining : 0,
+    };
 }
 export function startMorning(db, reviewDate, now) {
     if (!activeMorning(reviewDate, now) || !getAutomationEnabled(db))
