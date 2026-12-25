@@ -1,7 +1,7 @@
 import { canonicalAgentSql, expandAgentIds, profileLinkMap } from '../users/profileLinks.js';
 import { reviewerIdentity } from './reviewerIdentity.js';
 import { criteriaKeysFor, isQaV2Kind } from '../prompts/scorecardRegistry.js';
-import { buildEffectiveEvaluationWhere, businessDateSql, effectiveCriteriaSql, effectiveScoreSql, } from '../effectiveEvaluations.js';
+import { buildEffectiveEvaluationWhere, businessDateSql, effectiveCriteriaSql, effectiveScoreSql, metadataDimensionSql, } from '../effectiveEvaluations.js';
 import { periodKey } from './filters.js';
 import { andWhere, hasCriticalViolation, SCORECARD_KIND_ORDER, scorecardFilterSql, scorecardKindSql, toScorecardKind, } from './scorecardFilter.js';
 const UNKNOWN = '__unknown__';
@@ -33,6 +33,7 @@ function loadRows(database, filters, identity, previous = false) {
         to,
         agentIds: expandAgentIds(database, filters.agentIds),
         teamLeaders: filters.teamLeaders,
+        teamDirectory: database,
         reviewers: filters.reviewers,
         reviewerIdentity: identity,
         classifiers: filters.classifiers,
@@ -48,6 +49,7 @@ function loadRows(database, filters, identity, previous = false) {
     const rows = database
         .prepare(`SELECT e.id, ${agentId} AS agent_id, a.name AS agent_name, ${score} AS score,
               ${identity.keySql()} AS reviewer_key,
+              ${metadataDimensionSql('team_leader', 'e', database)} AS team_leader_key,
               ${criteria} AS criteria_json, e.source_metadata_json, e.created_at,
               ${businessDateSql()} AS business_date,
               ${scorecardKindSql('e', criteria)} AS scorecard
@@ -63,6 +65,7 @@ function unknownContactCount(database, filters, identity) {
     const where = buildEffectiveEvaluationWhere({
         agentIds: expandAgentIds(database, filters.agentIds),
         teamLeaders: filters.teamLeaders,
+        teamDirectory: database,
         reviewers: filters.reviewers,
         reviewerIdentity: identity,
         classifiers: filters.classifiers,
@@ -200,24 +203,24 @@ function filterOptions(database, identity, scorecard) {
         Boolean(database
             .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evaluation_revisions'")
             .get());
-    const includeReviewer = scorecardFilterSql(scorecard, 'e', revisions ? effectiveCriteriaSql() : 'e.criteria_json');
+    const matchesScorecard = scorecardFilterSql(scorecard, 'e', revisions ? effectiveCriteriaSql() : 'e.criteria_json');
     const rows = database
         .prepare(`SELECT e.source_metadata_json, ${identity.keySql()} AS reviewer_key,
-    ${includeReviewer ?? '1'} AS include_reviewer FROM evaluations e
+    ${metadataDimensionSql('team_leader', 'e', database)} AS team_leader_key,
+    ${matchesScorecard ?? '1'} AS matches_scorecard FROM evaluations e
     ${revisions ? 'LEFT JOIN evaluation_revisions er ON er.evaluation_id=e.id' : ''}`)
         .all();
-    const values = (key) => [...new Set(rows.map((row) => dimension(row, key)))]
+    const matching = rows.filter((row) => row.matches_scorecard);
+    const values = (keys) => [...new Set(keys)]
         .sort((a, b) => a.localeCompare(b))
         .map((value) => ({ value, label: value === UNKNOWN ? 'Unknown' : value }));
     return {
         agents,
-        team_leaders: values('team_leader'),
-        reviewers: [
-            ...new Set(rows.filter((row) => row.include_reviewer).map((row) => row.reviewer_key)),
-        ]
+        team_leaders: values(matching.map((row) => row.team_leader_key)),
+        reviewers: [...new Set(matching.map((row) => row.reviewer_key))]
             .map((value) => ({ value, label: identity.labelForKey(value) }))
             .sort((a, b) => a.label.localeCompare(b.label)),
-        classifiers: values('classifier'),
+        classifiers: values(rows.map((row) => dimension(row, 'classifier'))),
     };
 }
 export function buildAnalyticsDashboard(database, filters) {
@@ -288,7 +291,7 @@ export function buildAnalyticsDashboard(database, filters) {
         ],
         criteria,
         agent_breakdown: agentBreakdown(database, rows, filters.agentIds),
-        team_leader_breakdown: breakdown(rows, (row) => dimension(row, 'team_leader')),
+        team_leader_breakdown: breakdown(rows, (row) => row.team_leader_key),
         reviewer_breakdown: breakdown(rows, (row) => row.reviewer_key, identity.labelForKey),
         classifier_breakdown: breakdown(rows, (row) => dimension(row, 'classifier')),
     };

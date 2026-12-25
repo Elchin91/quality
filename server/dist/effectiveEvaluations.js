@@ -1,4 +1,5 @@
 import { contactDateSql } from './contactPeriod.js';
+import { canonicalAgentSql } from './users/profileLinks.js';
 export function businessDateSql(alias = 'e') {
     return contactDateSql(alias);
 }
@@ -29,11 +30,27 @@ function addRepeatedFilter(conditions, args, expression, values) {
     args.push(...values);
 }
 /** Match the normalized values exposed by analytics filter options and breakdowns. */
-export function metadataDimensionSql(key, alias = 'e') {
+export function metadataDimensionSql(key, alias = 'e', teamDirectory) {
     const metadata = `CASE WHEN json_valid(${alias}.source_metadata_json) THEN ${alias}.source_metadata_json ELSE '{}' END`;
     const value = `json_extract(${metadata}, '$.${key}')`;
     const whitespace = 'char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)';
     const label = `CASE WHEN typeof(${value})='text' THEN NULLIF(TRIM(${value}, ${whitespace}), '') END`;
+    // Imports can hold a historical label. Live QA only records the operator,
+    // so resolve missing labels through the same verified profile as Management.
+    if (key === 'team_leader' &&
+        teamDirectory &&
+        teamDirectory
+            .prepare("SELECT COUNT(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('agent_team_memberships','users')")
+            .pluck()
+            .get()) {
+        const agent = canonicalAgentSql(teamDirectory, `${alias}.agent_id`);
+        return `COALESCE(${label}, (
+      SELECT NULLIF(TRIM(lead.name, ${whitespace}), '')
+        FROM agent_team_memberships membership
+        JOIN users lead ON lead.id=membership.team_lead_user_id AND lead.role='team_lead'
+       WHERE membership.agent_id=${agent}
+    ), '__unknown__')`;
+    }
     return `COALESCE(${label}, '__unknown__')`;
 }
 export function buildEffectiveEvaluationWhere(filters, alias = 'e', revisionAlias = 'er') {
@@ -50,7 +67,7 @@ export function buildEffectiveEvaluationWhere(filters, alias = 'e', revisionAlia
         args.push(filters.to);
     }
     addRepeatedFilter(conditions, args, `${alias}.agent_id`, filters.agentIds);
-    addRepeatedFilter(conditions, args, metadataDimensionSql('team_leader', alias), filters.teamLeaders);
+    addRepeatedFilter(conditions, args, metadataDimensionSql('team_leader', alias, filters.teamLeaders?.length ? filters.teamDirectory : undefined), filters.teamLeaders);
     addRepeatedFilter(conditions, args, filters.reviewerIdentity?.keySql(alias) ?? metadataDimensionSql('reviewer', alias), filters.reviewerIdentity && filters.reviewers
         ? filters.reviewerIdentity.filterKeys(filters.reviewers)
         : filters.reviewers);

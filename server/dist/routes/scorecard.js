@@ -204,6 +204,7 @@ scorecardRouter.get('/evaluations', (req, res) => {
         to,
         agentIds: agent_id && expandAgentIds(db, agent_id),
         teamLeaders: team_leader,
+        teamDirectory: db,
         reviewers: reviewer,
         reviewerIdentity: identity,
         classifiers: classifier,
