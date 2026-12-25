@@ -6,6 +6,33 @@ const EMPTY = { contact: null, contact_kind: null, classifiers: [] };
 function columnExists(db, table, column) {
     return db.prepare(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
 }
+/** CSAT stores one request's paths. The regular catalog groups them by request. */
+function catalogClassifiers(raw) {
+    if (typeof raw !== 'string')
+        return [];
+    let groups;
+    try {
+        groups = JSON.parse(raw);
+    }
+    catch {
+        return [];
+    }
+    if (!Array.isArray(groups))
+        return [];
+    const paths = new Set();
+    for (const group of groups) {
+        for (const item of Array.isArray(group) ? group : [group]) {
+            // The HTTP source stores strings, MySQL stores { path }. Ignore other metadata.
+            const value = typeof item === 'string' ? item : item?.path;
+            if (typeof value !== 'string' || value.length > 16_384)
+                continue;
+            const path = value.trim().replace(/\s+/gu, ' ');
+            if (path)
+                paths.add(path);
+        }
+    }
+    return Array.from(paths, (path) => ({ path, note: null }));
+}
 function catalogContact(db, channel, sourceId) {
     const fetched = readContactContext(db, channel, sourceId) ?? EMPTY;
     if (channel === 'call') {
@@ -32,23 +59,12 @@ function catalogContact(db, channel, sourceId) {
         cached_contact_kind: fetched.contact_kind,
     });
     const other = fetched.contact_kind === 'other' ? fetched.contact : null;
-    let classifiers = fetched.classifiers;
-    if (!classifiers.length && typeof row?.classifiers_json === 'string') {
-        try {
-            const parsed = JSON.parse(row.classifiers_json);
-            if (Array.isArray(parsed))
-                classifiers = parsed
-                    .filter((value) => typeof value === 'string' && value.trim().length > 0)
-                    .map((path) => ({ path, note: null }));
-        }
-        catch {
-            // A malformed optional classifier must not hide a verified contact.
-        }
-    }
     return {
         contact: resolved?.value ?? other,
         contact_kind: resolved?.kind ?? (other ? 'other' : null),
-        classifiers,
+        classifiers: fetched.classifiers.length
+            ? fetched.classifiers
+            : catalogClassifiers(row?.classifiers_json),
     };
 }
 /** Customer number and agent classifier for one task: its reviewer or an admin only. */
