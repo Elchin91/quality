@@ -1,3 +1,4 @@
+import { reviewerCallNumberSql } from '../contactContext/reviewerContact.js';
 import { adminCsatSql, reviewerCsatSql } from '../qaAutomation/reviewerCsat.js';
 import { captureRuntimeInput, requireDatabase, requireIdentifier } from './runtimeInput.js';
 import { CallQaServiceError } from './service.js';
@@ -9,18 +10,20 @@ const TASK_STATUSES = new Set([
 ]);
 // eslint-disable-next-line no-control-regex -- Boundary validation must reject ASCII controls.
 const SAFE_TEXT = /^[^\u0000-\u001F\u007F]+$/u;
-const REVIEWER_VIEW_COLUMNS = `
+function reviewerViewColumns(numberSql) {
+    return `
   tasks.id AS task_id,tasks.status AS task_status,
   tasks.version AS task_version,tasks.scorecard_kind,tasks.assigned_at_utc,tasks.started_at_utc,
   tasks.completed_at_utc,tasks.cancelled_at_utc,tasks.deadline_at_utc,
   agents.name AS agent_name,records.call_started_at_utc,
   records.call_ended_at_utc,records.baku_date,records.duration_seconds,
-  records.caller_last_four,records.caller_number,records.direction,records.queue_label,
+  records.caller_last_four,${numberSql} AS caller_number,records.direction,records.queue_label,
   records.topic_names_json,records.hang_up_by,
   CASE WHEN records.recording_status = 'ready' AND uploads.id IS NOT NULL
     AND uploads.type = 'call' AND uploads.size = records.recording_size_bytes
     AND uploads.mime IS records.recording_mime_type THEN 1 ELSE 0 END AS recording_available`;
-const ADMIN_VIEW_COLUMNS = `${REVIEWER_VIEW_COLUMNS},tasks.source_record_id,
+}
+const ADMIN_VIEW_COLUMNS = `${reviewerViewColumns('records.caller_number')},tasks.source_record_id,
   tasks.assignment_reason,tasks.reviewer_user_id,reviewers.name AS reviewer_name`;
 const VIEW_JOINS = `
   FROM call_qa_tasks tasks
@@ -139,19 +142,19 @@ function statusClause(status) {
         : { sql: ' AND tasks.status = ?', params: [status] };
 }
 /** Matches the admin catalog: digit substring of the full number, or of the last four. */
-function customerNumberClause(customerNumber) {
+function customerNumberClause(customerNumber, numberSql) {
     if (customerNumber === undefined)
         return { sql: '', params: [] };
     if (typeof customerNumber !== 'string' || !/^\d{1,15}$/u.test(customerNumber))
         invalidInput();
     if (customerNumber.length > 4) {
         return {
-            sql: " AND instr(COALESCE(records.caller_number,''),?) > 0",
+            sql: ` AND instr(COALESCE(${numberSql},''),?) > 0`,
             params: [customerNumber],
         };
     }
     return {
-        sql: ` AND (instr(COALESCE(records.caller_number,''),?) > 0
+        sql: ` AND (instr(COALESCE(${numberSql},''),?) > 0
       OR instr(COALESCE(records.caller_last_four,''),?) > 0)`,
         params: [customerNumber, customerNumber],
     };
@@ -165,7 +168,8 @@ export function listReviewerCallQaTasks(db, query) {
     const page = values.page;
     const pageSize = values.pageSize;
     const status = statusClause(values.status);
-    const number = customerNumberClause(values.customerNumber);
+    const numberSql = reviewerCallNumberSql(database);
+    const number = customerNumberClause(values.customerNumber, numberSql);
     const ownership = `
     WHERE tasks.reviewer_user_id = ? AND reviewers.id = ?
       AND reviewers.role = 'reviewer' AND reviewers.active = 1
@@ -175,7 +179,7 @@ export function listReviewerCallQaTasks(db, query) {
         .prepare(`SELECT COUNT(*) AS count ${VIEW_JOINS} ${ownership}`)
         .get(...parameters);
     const rows = database
-        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS},${reviewerCsatSql(database, 'call')} ${VIEW_JOINS} ${ownership}
+        .prepare(`SELECT ${reviewerViewColumns(numberSql)},${reviewerCsatSql(database, 'call')} ${VIEW_JOINS} ${ownership}
        ORDER BY tasks.assigned_at_utc DESC,tasks.id ASC LIMIT ? OFFSET ?`)
         .all(...parameters, pageSize, (page - 1) * pageSize);
     return {
@@ -192,7 +196,7 @@ export function getReviewerCallQaTask(db, input) {
     const taskId = requireIdentifier(values.taskId, invalidInput);
     const reviewerUserId = requireIdentifier(values.reviewerUserId, invalidInput);
     const row = database
-        .prepare(`SELECT ${REVIEWER_VIEW_COLUMNS},${reviewerCsatSql(database, 'call', true)} ${VIEW_JOINS}
+        .prepare(`SELECT ${reviewerViewColumns(reviewerCallNumberSql(database))},${reviewerCsatSql(database, 'call', true)} ${VIEW_JOINS}
        WHERE tasks.id = ? AND tasks.reviewer_user_id = ? AND reviewers.id = ?
          AND reviewers.role = 'reviewer' AND reviewers.active = 1
          AND reviewers.must_change_password = 0`)

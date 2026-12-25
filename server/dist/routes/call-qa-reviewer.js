@@ -53,6 +53,7 @@ export function createCallQaReviewerRouter(options) {
         res.json(getGpuQueueSnapshot());
     });
     router.get('/call-qa/tasks', reviewer, asyncRoute(async (req, res) => {
+        res.setHeader('Cache-Control', 'private, no-store');
         const query = parseQuery(taskQuery, req);
         if (!query)
             return invalid(res);
@@ -71,6 +72,7 @@ export function createCallQaReviewerRouter(options) {
         }
     }));
     router.get('/call-qa/tasks/:id', reviewer, asyncRoute(async (req, res) => {
+        res.setHeader('Cache-Control', 'private, no-store');
         const taskId = parseId(req.params.id);
         if (!taskId)
             return invalid(res);

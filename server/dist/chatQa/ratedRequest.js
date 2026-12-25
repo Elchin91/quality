@@ -1,3 +1,4 @@
+import { channelContact } from '../contactContext/reviewerContact.js';
 import { nanoid } from 'nanoid';
 import { bakuReviewDay } from '../qaAutomation/reviewWindow.js';
 import { DEFAULT_CHAT_ELIGIBILITY_POLICY, evaluateEligibility } from './eligibility.js';
@@ -163,14 +164,15 @@ export async function prepareRatedChatRequest(input) {
       INSERT INTO source_interactions
         (id,source_system,conversation_id,completed_at_utc,baku_date,channels_json,queues_json,
          classifiers_json,external_agent_ids_json,agent_id,client_message_count,agent_message_count,
-         eligibility_state,first_seen_at,last_seen_at,message_counts_verified_at)
-      VALUES (?,'m10',?,?,?,?,?,?,?,?,?,?,'eligible',?,?,?)
+         eligibility_state,first_seen_at,last_seen_at,message_counts_verified_at,customer_contact)
+      VALUES (?,'m10',?,?,?,?,?,?,?,?,?,?,'eligible',?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET
         classifiers_json=excluded.classifiers_json,agent_id=excluded.agent_id,
         client_message_count=excluded.client_message_count,agent_message_count=excluded.agent_message_count,
         eligibility_state='eligible',last_seen_at=excluded.last_seen_at,
-        message_counts_verified_at=excluded.message_counts_verified_at
-    `).run(interactionId, conversationId, completedAtUtc, contactDate, JSON.stringify(normalized.channels), JSON.stringify(normalized.queues), JSON.stringify(Array.isArray(classifiers) ? classifiers : []), JSON.stringify(normalized.externalAgentIds), agentId, normalized.clientMessageCount, normalized.agentMessageCount, now, now, now);
+        message_counts_verified_at=excluded.message_counts_verified_at,
+        customer_contact=COALESCE(excluded.customer_contact,source_interactions.customer_contact)
+    `).run(interactionId, conversationId, completedAtUtc, contactDate, JSON.stringify(normalized.channels), JSON.stringify(normalized.queues), JSON.stringify(Array.isArray(classifiers) ? classifiers : []), JSON.stringify(normalized.externalAgentIds), agentId, normalized.clientMessageCount, normalized.agentMessageCount, now, now, now, channelContact(scope.channelId, normalized.channels)?.value ?? null);
         if (!existing)
             db.prepare(`
       INSERT INTO chat_qa_rated_requests

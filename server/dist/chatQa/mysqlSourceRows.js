@@ -1,5 +1,6 @@
 import { normalizeAgentUserId, normalizeConversationId, normalizeMessageConversationId, } from './sourceIdentity.js';
 import { normalizeRequestId } from './sourceRequestIdentity.js';
+import { channelContact } from '../contactContext/reviewerContact.js';
 import { toDate } from './sourceClientMapping.js';
 import { SourceDiagnosticError } from './sourceDiagnostics.js';
 import { MYSQL_IDENTITY_FIELDS as comparisonFields, } from './sourceFailureDetails.js';
@@ -93,9 +94,11 @@ export function mysqlChatRequest(row) {
     const requestType = text(row.requestType);
     if (!communicationType || !requestType)
         status = 'UNKNOWN';
+    const customerContact = channelContact(conversationId, [communicationType])?.value;
     return {
         requestId,
         conversationId,
+        ...(customerContact ? { customerContact } : {}),
         messageConversationId,
         reportIds: [normalizeReportId(row.reportId)],
         communicationType: communicationType ?? 'UNKNOWN',

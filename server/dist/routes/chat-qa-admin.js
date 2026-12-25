@@ -6,8 +6,9 @@ import { chatAiDraftStatus } from '../chatQa/aiDraft.js';
 import { autoConfirmSuggestedMappings, backfillConfirmedInteractionMappings, } from '../chatQa/syncMappings.js';
 import { cancelTask, createManualTask, reassignTask, } from '../chatQa/service.js';
 import { adminOptions, sourceSummary } from '../chatQa/adminMetadata.js';
+import { registerAdminChatDetails } from './chat-qa-admin-details.js';
 import { asyncRoute, calendarDate, idSchema, invalid, paginationShape, parseBody, parseQuery, reasonSchema, requireChatQaRole, sendError, } from '../chatQa/http.js';
-import { getPolicy, interactionDetail, listAdminTasks, listInteractions, listMappings, listSyncRuns, policyDto, } from '../chatQa/httpQueries.js';
+import { getPolicy, listAdminTasks, listInteractions, listMappings, listSyncRuns, policyDto, } from '../chatQa/httpQueries.js';
 import { QaPolicyRepository } from '../qaPolicies/repository.js';
 import { enqueueManualChatSync, getManualChatSync } from '../chatQa/manualSync.js';
 const runPageQuery = z.object({ ...paginationShape, ...sortQueryShape(runColumns) }).strict();
@@ -225,20 +226,7 @@ export function createChatQaAdminRouter(dependencies) {
             sendError(res, error, 'source_unavailable');
         }
     });
-    router.get('/admin/chat-interactions/:id', (req, res) => {
-        const parsed = idSchema.safeParse(req.params.id);
-        if (!parsed.success)
-            return invalid(res);
-        try {
-            const item = interactionDetail(dependencies.db, parsed.data, clock().getTime());
-            if (!item)
-                return res.status(404).json({ error: 'not_found', code: 'not_found' });
-            res.json(item);
-        }
-        catch (error) {
-            sendError(res, error, 'source_unavailable');
-        }
-    });
+    registerAdminChatDetails(router, dependencies.db, dependencies.runtime, clock);
     router.get('/admin/chat-agent-mappings', (req, res) => {
         const query = parseQuery(mappingPageQuery, req);
         if (!query)

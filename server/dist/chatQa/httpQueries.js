@@ -9,6 +9,7 @@ import { effectiveTranscriptJson } from './retention.js';
 import { chatAiDraftStatus } from './aiDraft.js';
 import { retainedTranscriptInterval } from './schema.js';
 import { ordinaryChatSourceSql } from './ratedSchema.js';
+import { chatContactColumns, reviewerChatContact } from '../contactContext/reviewerContact.js';
 import * as csat from '../qaAutomation/reviewerCsat.js';
 import { configuredDefaultCapacity, reviewerReadiness, reviewerReadinessMap, } from '../reviewerAssignment/repository.js';
 export { listSyncRuns, listMappings } from './adminTableQueries.js';
@@ -195,6 +196,7 @@ function taskDto(row, admin, assignment = null) {
         ...(admin
             ? csat.adminCsatFields(row.selected_by_csat, row.csat_signal)
             : csat.reviewerCsatFields(row.csat_rating, row.csat_signal, row.csat_feedback)),
+        ...(!admin && row.status !== 'cancelled' ? { reviewer_contact: reviewerChatContact(row) } : {}),
         status: row.status,
         deadline_at: row.deadline_at,
         contact_started_at: contact.startedAt,
@@ -252,7 +254,7 @@ export function listReviewerTasks(db, reviewerId, input, now) {
         .count;
     const rows = db
         .prepare(`SELECT tasks.*,agents.name agent_name,si.channels_json,si.client_message_count,
-     ${csat.reviewerCsatSql(db, 'chat')},
+     ${csat.reviewerCsatSql(db, 'chat')},${chatContactColumns(db)},
      si.agent_message_count,si.transcript_json,si.completed_at_utc closed_at_utc ${from}
      ORDER BY tasks.deadline_at,tasks.id LIMIT ? OFFSET ?`)
         .all(...args, input.page_size, (input.page - 1) * input.page_size);
@@ -276,7 +278,7 @@ export function listReviewerTasks(db, reviewerId, input, now) {
 export function reviewerTaskDetail(db, taskId, reviewerId, now = Date.now()) {
     const row = db
         .prepare(`SELECT tasks.*,agents.name agent_name,si.channels_json,si.client_message_count,
-     ${csat.reviewerCsatSql(db, 'chat', true)},
+     ${csat.reviewerCsatSql(db, 'chat', true)},${chatContactColumns(db)},
      si.agent_message_count,si.attachment_count,si.transcript_json,si.completed_at_utc closed_at_utc
      FROM chat_qa_tasks tasks JOIN source_interactions si ON si.id=tasks.interaction_id
      JOIN agents ON agents.id=tasks.agent_id WHERE tasks.id=? AND tasks.reviewer_user_id=?`)

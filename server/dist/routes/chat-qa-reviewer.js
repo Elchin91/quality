@@ -46,7 +46,7 @@ export function createChatQaReviewerRouter(dependencies) {
     const clock = dependencies.clock ?? (() => new Date());
     const aiDraftLimiter = dependencies.aiDraftLimiter ?? ((_req, _res, next) => next());
     const attachmentLimiter = dependencies.attachmentLimiter ?? ((_req, _res, next) => next());
-    router.use('/qa/tasks/:id', chatQaPrivateEvidenceHeaders);
+    router.use('/qa/tasks', chatQaPrivateEvidenceHeaders);
     router.use('/qa/tasks', requireChatQaRole('reviewer'));
     router.get('/qa/tasks', (req, res) => {
         const query = parseQuery(listQuery, req, REVIEWER_REPEATED_FILTERS);
